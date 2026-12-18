@@ -27,14 +27,14 @@ NATIVE means emitted by the selected code or directly available from its recorde
 | Component-level bottleneck triage | APPROXIMATION | Native wait, dispatch, retry, pressure and service distributions support hypotheses. Overlap and aggregation preclude exclusive costs. |
 | Exact parse, allocation, encode, stage and terminal barrier intervals | REQUIRES_INSTRUMENTATION | Time COPY text decode, batch construction, DuckLake preparation, staging calls and the ID-less finish separately. Allocator events are distinct from size hints and require separate coverage checks. |
 | Immediate successful atomic commit call | NATIVE | TRACE microseconds when enabled. No equivalent isolated buffered metric. |
-| Per-batch timeline including queue delay and failed attempts | REQUIRES_INSTRUMENTATION | Histograms lose identity and traces omit some paths. Link stream polls, dispatch, actual queue transitions, encoding choice, writes and completion across tasks. Check for missing events before attribution. |
+| Per-batch timeline including queue delay and failed attempts | REQUIRES_INSTRUMENTATION | Histograms lose identity and traces omit some paths. Use [scoped IDs](10-proposed-architecture.md) to link stream polls, dispatch, queue transitions, encoding choice, write attempts and completion across tasks. Flag missing links before attribution. |
 | Per-worker service time | REQUIRES_INSTRUMENTATION | Role labels and executor snapshots cannot reconstruct migrated tasks. |
 | Per-transaction CDC latency | REQUIRES_INSTRUMENTATION | Count and change distribution omit transaction identity, dispatch and durable frontier correlation. |
 | Exact physical storage wait, wake cause or task CPU from aggregate series | NOT_RELIABLY_MEASURABLE | Async overlap, background execution, caches and shared engines destroy the needed attribution. |
 | Sustained memory pressure | NATIVE | Domain usage, transition and activation histograms. Peak between samples remains unknown. |
 | RSS sampled peak and process I/O as stage costs | APPROXIMATION | Missed spikes and unrelated runtime activity. |
 | Independent committed correctness | EXTERNALLY_OBSERVABLE | Fresh reader for DuckLake. Null has no persistent rows to compare. |
-| Regression and causal diagnosis | APPROXIMATION | Native reports allow comparisons after compatibility and noise checks. Attribution requires correlated intervals, explicit overlap and gaps, measured probe overhead and a controlled stock follow-up. |
+| Regression and causal diagnosis | APPROXIMATION | Native reports allow comparisons after compatibility and noise checks. Attribution requires correlated intervals, explicit overlap and gaps, signed observer effects and a controlled stock follow-up. |
 
 ## Source inventory
 
