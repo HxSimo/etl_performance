@@ -1,6 +1,6 @@
 # 06 · Measurement coverage and metric inventory
 
-[Audit index](00-executive-summary.md) · VERIFIED_FROM_SOURCE at 2f8ea8a4. Coverage is an assessment (INFERRED). [09](09-feasibility-experiments.md) contains VERIFIED_EXPERIMENTALLY examples. The selected executable exports only a subset of these signals.
+[Audit index](00-executive-summary.md) · VERIFIED_FROM_SOURCE at 2f8ea8a4. Coverage is an assessment (INFERRED). [09](09-feasibility-experiments.md) contains VERIFIED_EXPERIMENTALLY examples. The selected executable exports only a subset of these signals. PROPOSED v0.1 diagnostics must fill the [per-batch gaps](07-instrumentation.md) independently of stock measurements.
 
 ## Recorder and lifetime
 
@@ -25,16 +25,16 @@ NATIVE means emitted by the selected code or directly available from its recorde
 | Table and range duration, received payload and ack totals | NATIVE | Recorder has no table or attempt ID on these. Reacquire for final render. See [03](03-initial-copy.md). |
 | Full synchronization through durable handoff | REQUIRES_INSTRUMENTATION | Driver must stay alive and observe sync-complete independently. Store states skip transient waits. |
 | Component-level bottleneck triage | APPROXIMATION | Native wait, dispatch, retry, pressure and service distributions support hypotheses. Overlap and aggregation preclude exclusive costs. |
-| Exact parse, allocation, encode, stage and terminal barrier intervals | REQUIRES_INSTRUMENTATION | Couple sampled profiles with local aggregate timers or explicit events. Allocator events are distinct from size hints. |
+| Exact parse, allocation, encode, stage and terminal barrier intervals | REQUIRES_INSTRUMENTATION | Time COPY text decode, batch construction, DuckLake preparation, staging calls and the ID-less finish separately. Allocator events are distinct from size hints and require separate coverage checks. |
 | Immediate successful atomic commit call | NATIVE | TRACE microseconds when enabled. No equivalent isolated buffered metric. |
-| Per-batch timeline including queue delay and failed attempts | REQUIRES_INSTRUMENTATION | Existing histograms lose identity. Trace and finish IDs have gaps. |
+| Per-batch timeline including queue delay and failed attempts | REQUIRES_INSTRUMENTATION | Histograms lose identity and traces omit some paths. Link stream polls, dispatch, actual queue transitions, encoding choice, writes and completion across tasks. Check for missing events before attribution. |
 | Per-worker service time | REQUIRES_INSTRUMENTATION | Role labels and executor snapshots cannot reconstruct migrated tasks. |
 | Per-transaction CDC latency | REQUIRES_INSTRUMENTATION | Count and change distribution omit transaction identity, dispatch and durable frontier correlation. |
 | Exact physical storage wait, wake cause or task CPU from aggregate series | NOT_RELIABLY_MEASURABLE | Async overlap, background execution, caches and shared engines destroy the needed attribution. |
 | Sustained memory pressure | NATIVE | Domain usage, transition and activation histograms. Peak between samples remains unknown. |
 | RSS sampled peak and process I/O as stage costs | APPROXIMATION | Missed spikes and unrelated runtime activity. |
 | Independent committed correctness | EXTERNALLY_OBSERVABLE | Fresh reader for DuckLake. Null has no persistent rows to compare. |
-| Regression and causal diagnosis | APPROXIMATION | Native reports allow comparisons after compatibility and noise checks. Attribution requires a controlled follow-up. |
+| Regression and causal diagnosis | APPROXIMATION | Native reports allow comparisons after compatibility and noise checks. Attribution requires correlated intervals, explicit overlap and gaps, measured probe overhead and a controlled stock follow-up. |
 
 ## Source inventory
 

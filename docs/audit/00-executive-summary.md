@@ -2,9 +2,9 @@
 
 **READY WITH CONSTRAINTS** · 18 December 2026 · Supabase ETL [2f8ea8a4b5e17576470b25f6c2c44a2b9e55926f](https://github.com/supabase/etl/commit/2f8ea8a4b5e17576470b25f6c2c44a2b9e55926f)
 
-The first version can reuse the upstream `table_copy` process for initial COPY to Null and local DuckLake. Build it from a private export of a local commit. The Lab should own experiment isolation, independent validation, resource accounting, paired comparisons and reproducible reports. Use **the interval from just before `Pipeline::start` until the driver observes `FinishedCopy`** for the primary COPY measurement. A separate observer is necessary to measure full synchronization.
+Use the upstream `table_copy` subprocess as the uninstrumented baseline for initial COPY to Null and local DuckLake. Prefer a private export of a local commit. The Lab owns experiment isolation, independent validation, resource accounting, paired comparisons and reproducible reports. **v0.1 requires opt-in per-batch diagnostics** to correlate events and attribute time across tasks. Disable them for baseline measurements. Use **the interval from just before `Pipeline::start` until the driver observes `FinishedCopy`** for the primary COPY measurement. A separate observer is necessary to measure full synchronization.
 
-**Scope limit.** The three named product and validation specifications were unavailable. This decision covers the requirements stated in the supplied Phase 0 brief. [11](11-risk-assessment.md) records the qualification, individual assessments and unresolved questions. The decision supports starting Phase 1 after authorization. Performance regression gates remain unvalidated.
+**Scope limit.** The three named specifications were unavailable during the initial audit. This revision incorporates the supplied reconciliation requirements. Additional requirements in the original documents remain unverified. [11](11-risk-assessment.md) records the qualification, individual assessments and unresolved questions. The decision supports starting Phase 1 after authorization. Performance regression gates remain unvalidated.
 
 ## What changes the design
 
@@ -14,7 +14,7 @@ The first version can reuse the upstream `table_copy` process for initial COPY t
 | VERIFIED_EXPERIMENTALLY · Extra observers reached SyncDone on both sinks. One traced DuckLake run spent roughly 12.15 s before catch-up assignment and 6.9 ms from assignment log to target log. [09](09-feasibility-experiments.md) | Time pre-handoff delay separately. Its cause is UNKNOWN. A quiet source need not advance promptly to Ready. |
 | VERIFIED_FROM_SOURCE · DuckLake reports Accepted for nonempty COPY, including the immediate path. Null returns Durable immediately and its wrapper counts dispatches. [04](04-destinations.md) | Verify the DuckLake snapshot independently. Null is a useful control for the shared source path. Subtracting times cannot isolate destination cost. |
 | VERIFIED_EXPERIMENTALLY · In one-batch exports 37,121 bytes of COPY payload corresponded to a 176,000-byte decoded estimate. [06](06-telemetry.md) and [09](09-feasibility-experiments.md) | Record byte domain and denominator. Separate CPU, wall, RSS and heap observations. Existing telemetry supports triage. Exact attribution needs additional evidence. |
-| VERIFIED_FROM_SOURCE · The upstream direct binary can run this fixture. The TPC-C orchestration has different workloads and sink coverage. PR 1329 has a clean parent/squash pair. [05](05-existing-benchmarks.md) and [04](04-destinations.md) | Wrap the direct binary. Use the historical pair as an independent test of sensitivity after A/A. Keep historical knowledge outside detection rules. |
+| VERIFIED_FROM_SOURCE · The upstream direct binary can run this fixture. The TPC-C orchestration has different workloads and sink coverage. PR 1329 has a clean parent/squash pair. [05](05-existing-benchmarks.md) and [04](04-destinations.md) | Wrap the direct binary. After A/A, check whether stock runs detect the historical effect and diagnostics locate the affected stage. Keep historical knowledge outside detection rules. |
 
 ## Evidence and limits
 
@@ -22,7 +22,7 @@ The first version can reuse the upstream `table_copy` process for initial COPY t
 
 **UNKNOWN.** The project's pinned Rust 1.95.0 release build, 100,000-row grid, historical timing effect, probe overhead and host noise floor remain untested. Docker and Heaptrack were absent and hardware counters unusable on the inspected guest. These short debug runs support feasibility only. They cannot establish a typical cost, causal bottleneck or regression threshold.
 
-**PROPOSED.** First prove the same release binary can run both sinks with clean teardown and typed readback of every reference shape. Then establish A/A noise, run balanced A/B trials and qualify diagnostic observers independently. [08](08-benchmark-methodology.md) defines the protocol. Defer CDC workloads, recovery campaigns, other sinks, a web UI and permanent source instrumentation.
+**PROPOSED.** Support isolated native and Docker PostgreSQL 18, starting with native. Prove the same stock release binary can run both sinks with clean teardown and typed DuckLake readback of every reference shape. Check multi-batch correlation and separate encoding from write time before campaigns. Establish A/A noise, run balanced A/B trials and measure observer overhead independently. [08](08-benchmark-methodology.md) defines the protocol. Defer CDC workloads, recovery campaigns, other sinks, a web UI and permanent source instrumentation.
 
 ## Reading guide
 
