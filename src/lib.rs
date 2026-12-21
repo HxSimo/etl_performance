@@ -1,4 +1,5 @@
 //! Contracts for Supabase ETL initial COPY experiments.
+pub mod cluster;
 pub mod config;
 pub mod environment;
 pub mod identity;

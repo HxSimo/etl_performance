@@ -1,0 +1,458 @@
+//! The private scope lock serializes acquisition and recovery. Each synced
+//! line commits one complete snapshot, chained to the preceding exact bytes.
+use super::*;
+use process::Process;
+use std::{
+    collections::BTreeMap,
+    fs::{File, OpenOptions},
+    io::{BufRead, BufReader, Read, Write},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+};
+
+pub(super) fn uid() -> u32 {
+    rustix::process::geteuid().as_raw()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct FileId {
+    dev: u64,
+    ino: u64,
+}
+impl FileId {
+    pub fn from(m: &fs::Metadata) -> Self {
+        Self {
+            dev: m.dev(),
+            ino: m.ino(),
+        }
+    }
+    fn private(path: &Path, dir: bool) -> Result<Self> {
+        let m = path.symlink_metadata().map_err(|_| Fault::Directory)?;
+        if m.uid() != uid()
+            || m.mode() & 0o7777 != if dir { 0o700 } else { 0o600 }
+            || (if dir {
+                !m.is_dir()
+            } else {
+                !m.is_file() || m.nlink() != 1
+            })
+        {
+            return Err(Fault::Directory);
+        }
+        Ok(Self::from(&m))
+    }
+}
+
+pub(super) fn random() -> Result<String> {
+    let mut bytes = [0; 32];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(Digest256::of(&bytes).hex().to_owned())
+}
+fn mkdir(path: &Path) -> Result<FileId> {
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(path)
+        .map_err(|_| Fault::Directory)?;
+    FileId::private(path, true)
+}
+fn create(path: &Path, data: &[u8]) -> Result<FileId> {
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(data)?;
+    file.sync_all()?;
+    FileId::private(path, false)
+}
+fn valid_id(id: &str) -> bool {
+    id.len() == 16
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Phase {
+    Intent,
+    Prepare,
+    Private,
+    Init,
+    Launch,
+    Waiting,
+    Inspect,
+    Verified,
+    Releasing,
+    Removing,
+    Released,
+    Unresolved,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct State {
+    version: V1,
+    pub run: String,
+    plan: Digest256,
+    uid: u32,
+    owner: Process,
+    scope: FileId,
+    root: FileId,
+    journal: FileId,
+    marker: FileId,
+    pub token: String,
+    pub phase: Phase,
+    work: Option<FileId>,
+    entries: BTreeMap<String, FileId>,
+    pending_entry: Option<String>,
+    pub released: Vec<Resource>,
+    pub port: u16,
+    pub native: Option<native::Evidence>,
+    pub compose: Option<compose::Evidence>,
+    pub helper: Option<Process>,
+    pub helper_intent: bool,
+    pub server: Option<sql::Server>,
+    pub primary: Option<Fault>,
+    pub failures: Vec<Failure>,
+}
+
+pub(super) struct Journal {
+    _lock: File,
+    file: File,
+    chain: Digest256,
+    pub root: PathBuf,
+    pub work: PathBuf,
+    pub state: State,
+}
+
+const SCOPE: &str = ".etl-pg";
+const LOG: &str = "journal.jsonl";
+const MARKER: &str = "owner";
+
+fn digest(state: &State) -> Result<Digest256> {
+    Ok(Digest256::of(
+        &serde_json::to_vec(state).map_err(|_| Fault::Io)?,
+    ))
+}
+
+fn read(root: &Path, scope: FileId) -> Result<(State, Digest256)> {
+    let dir = FileId::private(root, true)?;
+    let path = root.join(LOG);
+    let id = FileId::private(&path, false)?;
+    let mut chain = Digest256::of(b"etl-pg-v1");
+    let mut last = None;
+    let file = File::open(&path)?;
+    if file.metadata()?.len() > 64 * 1024 * 1024 {
+        return Err(Fault::InterruptedJournal);
+    }
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        let (hash, checksum, state): (Digest256, Digest256, State) =
+            serde_json::from_slice(&line).map_err(|_| Fault::InterruptedJournal)?;
+        if !line.ends_with(b"\n")
+            || hash != chain
+            || checksum != digest(&state)?
+            || state.root != dir
+            || state.scope != scope
+            || state.journal != id
+            || state.uid != uid()
+            || !valid_id(&state.run)
+            || !root.ends_with(&state.run)
+            || state.marker != FileId::private(&root.join(MARKER), false)?
+            || state.token.len() != 64
+            || fs::read(root.join(MARKER))? != state.token.as_bytes()
+        {
+            return Err(Fault::InterruptedJournal);
+        }
+        chain = Digest256::of(&line);
+        last = Some(state);
+    }
+    Ok((last.ok_or(Fault::InterruptedJournal)?, chain))
+}
+
+impl Journal {
+    pub fn open(
+        input: &Resolved,
+        parent: &Path,
+        recover: Option<&str>,
+        report: &mut Report,
+    ) -> Result<Self> {
+        let base = parent.join(SCOPE);
+        if input.bindir.as_ref().is_some_and(|p| {
+            p.ends_with("postgresql/18/bin")
+                && p.parent().is_some_and(|install| base.starts_with(install))
+        }) || base.starts_with(input.output())
+            || input.output().starts_with(&base)
+            || parent
+                .components()
+                .any(|c| c.as_os_str() == ".etl-performance-builds" || c.as_os_str() == SCOPE)
+            || [
+                Some(&input.checkout),
+                input.bindir.as_ref(),
+                input.extensions.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|p| base.starts_with(p) || p.starts_with(&base))
+        {
+            return Err(Fault::Directory);
+        }
+        if recover.is_some_and(|s| !valid_id(s)) {
+            return Err(Fault::Identity);
+        }
+        let new = !base.try_exists()?;
+        if new {
+            if recover.is_some() {
+                return Err(Fault::Directory);
+            }
+            mkdir(&base)?;
+        }
+        let scope = FileId::private(&base, true)?;
+        let lock = File::open(&base)?;
+        lock.try_lock().map_err(|_| Fault::ActiveOwner)?;
+        if FileId::from(&lock.metadata()?) != scope || base.canonicalize()? != base {
+            return Err(Fault::Directory);
+        }
+        let index = base.join("scope");
+        let key = serde_json::to_vec(&(V1, scope, uid())).map_err(|_| Fault::Io)?;
+        if new {
+            create(&index, &key)?;
+            lock.sync_all()?;
+            File::open(parent)?.sync_all()?;
+        }
+        FileId::private(&index, false)?;
+        if fs::read(index)? != key {
+            return Err(Fault::Directory);
+        }
+        if recover.is_none() {
+            for entry in fs::read_dir(&base)? {
+                let path = entry?.path();
+                if path.ends_with("scope") {
+                    continue;
+                }
+                let (prior, _) = read(&path, scope).inspect_err(|_| {
+                    report.cleanup = Cleanup::Unverified;
+                    if let Some(id) = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .filter(|s| valid_id(s))
+                    {
+                        report.evidence = Some(Path::new(SCOPE).join(id));
+                        report.run_id = Some(id.into());
+                    }
+                })?;
+                if prior.phase != Phase::Released || !absent(&path.join("work"))? {
+                    report.evidence = Some(Path::new(SCOPE).join(&prior.run));
+                    report.run_id = Some(prior.run);
+                    report.cleanup = Cleanup::Unverified;
+                    return Err(Fault::PendingRecovery);
+                }
+            }
+        }
+        let run = match recover {
+            Some(id) => id.to_owned(),
+            None => random()?[..16].to_owned(),
+        };
+        let root = base.join(&run);
+        let work = root.join("work");
+        report.evidence = Some(Path::new(SCOPE).join(&run));
+        report.run_id = Some(run.clone());
+        let path = root.join(LOG);
+        let (state, chain) = if recover.is_some() {
+            let (state, chain) = read(&root, scope)?;
+            if state.plan != *input.plan().digest() {
+                return Err(Fault::Identity);
+            }
+            if state.phase != Phase::Released && state.owner.alive()? {
+                return Err(Fault::ActiveOwner);
+            }
+            (state, chain)
+        } else {
+            let directory = mkdir(&root)?;
+            report.cleanup = Cleanup::Unverified;
+            let token = random()?;
+            let marker = create(&root.join(MARKER), token.as_bytes())?;
+            let journal = create(&path, b"")?;
+            File::open(&root)?.sync_all()?;
+            lock.sync_all()?;
+            (
+                State {
+                    version: V1,
+                    run,
+                    plan: input.plan().digest().clone(),
+                    uid: uid(),
+                    owner: Process::current()?,
+                    scope,
+                    root: directory,
+                    journal,
+                    marker,
+                    token,
+                    phase: Phase::Intent,
+                    work: None,
+                    entries: BTreeMap::new(),
+                    pending_entry: None,
+                    released: Vec::new(),
+                    port: 0,
+                    native: None,
+                    compose: None,
+                    helper: None,
+                    helper_intent: false,
+                    server: None,
+                    primary: None,
+                    failures: vec![],
+                },
+                Digest256::of(b"etl-pg-v1"),
+            )
+        };
+        let file = OpenOptions::new()
+            .append(true)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(path)?;
+        let mut j = Self {
+            _lock: lock,
+            file,
+            root,
+            work,
+            state,
+            chain,
+        };
+        j.validate()?;
+        if recover.is_none() {
+            j.record(Phase::Intent)?
+        }
+        Ok(j)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let s = &self.state;
+        if self.root.canonicalize()? != self.root
+            || FileId::private(self.root.parent().ok_or(Fault::Directory)?, true)? != s.scope
+            || FileId::private(&self.root, true)? != s.root
+            || FileId::private(&self.root.join(LOG), false)? != s.journal
+            || FileId::from(&self.file.metadata()?) != s.journal
+            || FileId::private(&self.root.join(MARKER), false)? != s.marker
+            || fs::read(self.root.join(MARKER))? != s.token.as_bytes()
+        {
+            return Err(Fault::Directory);
+        }
+        match s.work {
+            Some(id) => {
+                if absent(&self.work)? && s.phase == Phase::Removing {
+                    return Ok(());
+                }
+                if FileId::private(&self.work, true)? != id {
+                    return Err(Fault::Directory);
+                }
+                for (name, expected) in &s.entries {
+                    if !matches!(
+                        name.as_str(),
+                        "token" | "data" | "socket" | "pass" | "pgpass" | "compose.json"
+                    ) || FileId::private(
+                        &self.work.join(name),
+                        matches!(name.as_str(), "data" | "socket"),
+                    )? != *expected
+                    {
+                        return Err(Fault::Directory);
+                    }
+                }
+                if fs::read(self.work.join("token"))? != s.token.as_bytes() {
+                    return Err(Fault::Identity);
+                }
+            }
+            None if !absent(&self.work)? => return Err(Fault::Directory),
+            None => (),
+        }
+        Ok(())
+    }
+
+    pub fn record(&mut self, phase: Phase) -> Result<()> {
+        self.validate()?;
+        self.state.phase = phase;
+        let mut line = serde_json::to_vec(&(&self.chain, digest(&self.state)?, &self.state))
+            .map_err(|_| Fault::Io)?;
+        line.push(b'\n');
+        self.file.write_all(&line)?;
+        self.file.sync_data()?;
+        self.chain = Digest256::of(&line);
+        Ok(())
+    }
+
+    pub fn create_work(&mut self) -> Result<()> {
+        self.state.work = Some(mkdir(&self.work)?);
+        self.add("token", self.state.token.clone().as_bytes())?;
+        File::open(&self.root)?.sync_all()?;
+        self.record(Phase::Private)
+    }
+
+    pub fn add(&mut self, name: &str, data: &[u8]) -> Result<()> {
+        if name != "token" {
+            self.state.pending_entry = Some(name.into());
+            self.record(self.state.phase)?;
+        }
+        let path = self.work.join(name);
+        let id = if matches!(name, "data" | "socket") {
+            mkdir(&path)?
+        } else {
+            create(&path, data)?
+        };
+        self.state.entries.insert(name.to_owned(), id);
+        self.state.pending_entry = None;
+        File::open(&self.work)?.sync_all()?;
+        self.record(self.state.phase)
+    }
+
+    pub fn remove_work(&mut self, deadline: Instant) -> Result<()> {
+        self.validate()?;
+        if self.state.work.is_some() && !absent(&self.work)? {
+            for entry in fs::read_dir(&self.work)? {
+                let name = entry?.file_name();
+                if !self
+                    .state
+                    .entries
+                    .contains_key(name.to_str().ok_or(Fault::Directory)?)
+                {
+                    return Err(Fault::Directory);
+                }
+            }
+            check_tree(&self.work, self.state.root.dev, deadline)?;
+            self.validate()?;
+            fs::remove_dir_all(&self.work)?;
+            File::open(&self.root)?.sync_all()?;
+        }
+        if !absent(&self.work)? {
+            return Err(Fault::Directory);
+        }
+        self.state.work = None;
+        self.state.entries.clear();
+        Ok(())
+    }
+}
+
+pub(super) fn absent(path: &Path) -> Result<bool> {
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+        Ok(_) => Ok(false),
+        Err(_) => Err(Fault::Directory),
+    }
+}
+
+fn check_tree(path: &Path, dev: u64, deadline: Instant) -> Result<()> {
+    for entry in fs::read_dir(path)? {
+        if Instant::now() >= deadline {
+            return Err(Fault::Deadline);
+        }
+        let entry = entry?;
+        let m = entry.metadata()?;
+        if m.dev() != dev || m.uid() != uid() || !(m.is_dir() || (m.is_file() && m.nlink() == 1)) {
+            return Err(Fault::Directory);
+        }
+        if m.is_dir() {
+            check_tree(&entry.path(), dev, deadline)?
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,550 @@
+//! One local PostgreSQL lease. Provisioning has no TrialResult or timing sample.
+mod compose;
+mod journal;
+mod native;
+mod process;
+mod sql;
+
+use crate::{
+    Digest256, V1,
+    config::Resolved,
+    outcome::{Cleanup, Execution, Resource},
+    plan::Postgres,
+};
+use journal::{Journal, Phase};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    process::Child,
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
+    time::{Duration, Instant},
+};
+
+type Result<T> = std::result::Result<T, Fault>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Fault {
+    ActiveOwner,
+    Cancelled,
+    Deadline,
+    Directory,
+    DiskLow,
+    DiskUnknown,
+    Helper,
+    Identity,
+    InterruptedJournal,
+    Io,
+    MissingTool,
+    MissingImage,
+    Docker,
+    Mount,
+    PendingRecovery,
+    Port,
+    Privilege,
+    Readiness,
+    Settings,
+    Slots,
+    Startup,
+    Untrusted,
+    WrongVersion,
+}
+impl From<io::Error> for Fault {
+    fn from(_: io::Error) -> Self {
+        Self::Io
+    }
+}
+impl Fault {
+    fn execution(self) -> Execution {
+        match self {
+            Self::Deadline => Execution::TimedOut,
+            Self::Cancelled => Execution::Cancelled,
+            Self::MissingTool
+            | Self::MissingImage
+            | Self::Privilege
+            | Self::Untrusted
+            | Self::DiskUnknown
+            | Self::DiskLow => Execution::MissingCapability,
+            _ => Execution::Failed,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+struct Failure {
+    resource: Resource,
+    cause: Fault,
+}
+
+#[derive(Serialize)]
+pub struct Report {
+    schema_version: V1,
+    plan_sha256: Digest256,
+    backend: &'static str,
+    benchmark_sample: bool,
+    recovery: bool,
+    pub passed: bool,
+    run_id: Option<String>,
+    evidence: Option<PathBuf>,
+    execution: Execution,
+    error: Option<Fault>,
+    cleanup: Cleanup,
+    failures: Vec<Failure>,
+    server: Option<sql::Server>,
+    native: Option<native::Evidence>,
+    compose: Option<compose::Evidence>,
+    docker_storage: Space,
+    storage: Space,
+    released: Vec<Resource>,
+    loopback_port: Option<u16>,
+    original_error: Option<Fault>,
+}
+
+impl Report {
+    pub fn summary(&self) -> String {
+        format!(
+            "PostgreSQL {} provisioning · {:?} · {:?}\nCleanup {:?} · {:?}\nEvidence {} (relative to existing output parent)\nNo benchmark sample.",
+            self.backend,
+            self.execution,
+            self.error,
+            self.cleanup,
+            self.failures,
+            self.evidence
+                .as_deref()
+                .unwrap_or(Path::new("unavailable"))
+                .display()
+        )
+    }
+    fn failed(&mut self, resource: Resource, cause: Fault) {
+        self.failures.push(Failure { resource, cause });
+    }
+    fn finish(&mut self) {
+        if let Some((first, rest)) = self.failures.split_first() {
+            self.cleanup = Cleanup::Failed {
+                first: first.resource,
+                additional: rest.iter().map(|f| f.resource).collect(),
+            };
+        }
+        self.passed = self.error.is_none() && self.cleanup == Cleanup::Released;
+    }
+    fn primary(&mut self, cause: Fault) {
+        self.execution = cause.execution();
+        self.error = Some(cause);
+    }
+}
+
+#[derive(Default, Serialize)]
+struct Space {
+    initial_bytes: Option<u64>,
+    minimum_bytes: Option<u64>,
+    samples: u64,
+}
+
+impl Space {
+    fn observe(&mut self, bytes: Option<u64>) -> Result<()> {
+        let bytes = bytes.ok_or(Fault::DiskUnknown)?;
+        self.initial_bytes.get_or_insert(bytes);
+        self.minimum_bytes = Some(self.minimum_bytes.unwrap_or(bytes).min(bytes));
+        self.samples += 1;
+        if bytes < 512 * 1024 * 1024 {
+            return Err(Fault::DiskLow);
+        }
+        Ok(())
+    }
+}
+
+fn free(path: &Path) -> Option<u64> {
+    #[cfg(test)]
+    if let Some((n, bytes)) = tests::SPACE.get() {
+        if n == 0 {
+            return Some(bytes);
+        }
+        tests::SPACE.set(Some((n - 1, bytes)));
+    }
+    let v = rustix::fs::statvfs(path).ok()?;
+    v.f_bavail.checked_mul(v.f_frsize)
+}
+
+struct Lease<'a> {
+    input: &'a Resolved,
+    cancel: &'a AtomicBool,
+    deadline: Instant,
+    releasing: bool,
+    journal: Journal,
+    server: Option<Child>,
+    docker_root: Option<PathBuf>,
+    report: &'a mut Report,
+}
+
+// The only boundary for a future fixture. No serializable or printable credentials.
+// Keep the lease borrowed until the caller has finished using the endpoint.
+pub(crate) struct Verified<'a, 'b>(&'a mut Lease<'b>);
+
+impl Verified<'_, '_> {
+    pub(crate) fn endpoint(&mut self) -> Result<(u16, PathBuf)> {
+        self.0.guard()?;
+        let id = self.0.gate()?;
+        if !self
+            .0
+            .journal
+            .state
+            .server
+            .as_ref()
+            .is_some_and(|s| s.matches(&id))
+        {
+            return Err(Fault::Identity);
+        }
+        Ok((
+            self.0.journal.state.port,
+            self.0.journal.work.join("pgpass"),
+        ))
+    }
+}
+
+impl<'b> Lease<'b> {
+    fn guard(&mut self) -> Result<()> {
+        if Instant::now() >= self.deadline {
+            return Err(Fault::Deadline);
+        }
+        if !self.releasing {
+            if self.cancel.load(Ordering::Acquire) {
+                return Err(Fault::Cancelled);
+            }
+            self.report.storage.observe(free(&self.journal.root))?;
+            if let Some(root) = &self.docker_root {
+                self.report.docker_storage.observe(free(root))?;
+            }
+        }
+        self.journal.validate()
+    }
+
+    fn pause(&mut self) -> Result<()> {
+        self.guard()?;
+        thread::sleep(
+            Duration::from_millis(20).min(self.deadline.saturating_duration_since(Instant::now())),
+        );
+        Ok(())
+    }
+
+    fn step(&mut self, phase: Phase) -> Result<()> {
+        self.guard()?;
+        self.journal.record(phase)?;
+        #[cfg(test)]
+        if !self.releasing && tests::CANCEL_AT.get() == Some(phase) {
+            self.cancel.store(true, Ordering::Release);
+        }
+        self.guard()
+    }
+
+    fn acquire(&mut self) -> Result<Verified<'_, 'b>> {
+        self.step(Phase::Prepare)?;
+        self.journal.create_work()?;
+        self.step(Phase::Private)?;
+        if self.input.bindir.is_some() {
+            self.start_native()?
+        } else {
+            self.start_compose()?
+        }
+        self.step(Phase::Inspect)?;
+        let identity = self.gate()?;
+        let server = self.inspect(identity)?;
+        if !server.matches(&self.gate()?) {
+            return Err(Fault::Identity);
+        }
+        self.journal.state.server = Some(server.clone());
+        self.report.server = Some(server);
+        self.step(Phase::Verified)?;
+        Ok(Verified(self))
+    }
+
+    fn gate(&mut self) -> Result<sql::Identity> {
+        if self.input.bindir.is_some() {
+            self.native_gate()
+        } else {
+            self.compose_gate()
+        }
+    }
+    fn inspect(&mut self, id: sql::Identity) -> Result<sql::Server> {
+        if self.input.bindir.is_some() {
+            self.native_sql(id)
+        } else {
+            self.compose_sql(id)
+        }
+    }
+
+    fn release(&mut self) {
+        if self.journal.state.phase == Phase::Released {
+            self.report.cleanup = Cleanup::Released;
+            self.report
+                .released
+                .clone_from(&self.journal.state.released);
+            return;
+        }
+        self.releasing = true;
+        self.deadline = Instant::now()
+            + Duration::from_secs(self.input.plan().experiment().shutdown_grace_s.get().into());
+        if self.report.recovery
+            && self.journal.state.phase == Phase::Removing
+            && journal::absent(&self.journal.work) == Ok(true)
+        {
+            if let Err(e) = self
+                .journal
+                .remove_work(self.deadline)
+                .and_then(|()| self.journal.record(Phase::Released))
+            {
+                self.report.failed(Resource::Directory, e);
+            } else {
+                self.report.cleanup = Cleanup::Released;
+            }
+            return;
+        }
+        if let Err(e) = self.step(Phase::Releasing) {
+            self.report.failed(Resource::Directory, e);
+            return;
+        }
+        if let Err(e) = self.helpers_gone() {
+            self.report.failed(Resource::Child, e);
+            self.report.failed(Resource::Directory, Fault::Identity);
+            return;
+        } else {
+            self.report.released.push(Resource::Child);
+        }
+        if let Some(server) = self.journal.state.server.clone() {
+            // Reserve most of shutdown for stopping and independent checks.
+            let stop_deadline = self.deadline;
+            self.deadline =
+                Instant::now() + stop_deadline.saturating_duration_since(Instant::now()) / 3;
+            let check = self.gate().and_then(|id| self.inspect(id));
+            self.deadline = stop_deadline;
+            match check {
+                Ok(actual) if actual == server => self.report.released.push(Resource::Slots),
+                Err(Fault::Startup) if self.report.recovery => (),
+                Err(e) => self.report.failed(Resource::Slots, e),
+                _ => self.report.failed(Resource::Slots, Fault::Identity),
+            }
+        }
+        let stopped = if self.input.bindir.is_some() {
+            self.stop_native()
+        } else {
+            self.stop_compose()
+        };
+        match stopped {
+            Ok(())
+                if self
+                    .journal
+                    .state
+                    .native
+                    .as_ref()
+                    .is_some_and(|n| n.launched)
+                    || self.journal.state.compose.is_some() =>
+            {
+                self.report.released.push(Resource::Cluster)
+            }
+            Ok(()) => (),
+            Err(e) => self.report.failed(Resource::Cluster, e),
+        }
+        if stopped.is_ok() && self.report.failures.is_empty() {
+            let removed = self
+                .step(Phase::Removing)
+                .and_then(|()| self.journal.remove_work(self.deadline));
+            match removed {
+                Ok(()) => self.report.released.push(Resource::Directory),
+                Err(e) => self.report.failed(Resource::Directory, e),
+            }
+        } else {
+            self.report.failed(Resource::Directory, Fault::Identity);
+        }
+        let phase = if self.report.failures.is_empty() {
+            Phase::Released
+        } else {
+            Phase::Unresolved
+        };
+        self.journal
+            .state
+            .released
+            .clone_from(&self.report.released);
+        self.journal
+            .state
+            .failures
+            .clone_from(&self.report.failures);
+        if let Err(e) = self.journal.record(phase) {
+            self.report.failed(Resource::Directory, e);
+        } else if phase == Phase::Released {
+            self.report.cleanup = Cleanup::Released;
+        }
+    }
+}
+
+/// Exercise the same acquisition and release used by a future fixture, or
+/// reconcile one interrupted run. Recovery never grants a verified connection.
+pub fn check(input: &Resolved, cancel: &AtomicBool, recover: Option<&str>) -> Report {
+    with_cluster(input, cancel, recover, |verified| {
+        verified.endpoint().map(|_| ())
+    })
+}
+
+pub(crate) fn with_cluster(
+    input: &Resolved,
+    cancel: &AtomicBool,
+    recover: Option<&str>,
+    use_verified: impl FnOnce(&mut Verified<'_, '_>) -> Result<()>,
+) -> Report {
+    let exp = input.plan().experiment();
+    let deadline = Instant::now() + Duration::from_secs(exp.setup_timeout_s.get().into());
+    let mut report = Report {
+        schema_version: V1,
+        plan_sha256: input.plan().digest().clone(),
+        backend: match exp.postgres {
+            Postgres::Native { .. } => "native",
+            Postgres::Docker { .. } => "docker",
+        },
+        benchmark_sample: false,
+        recovery: recover.is_some(),
+        passed: false,
+        run_id: None,
+        evidence: None,
+        execution: Execution::Succeeded,
+        error: None,
+        cleanup: if recover.is_some() {
+            Cleanup::Unverified
+        } else {
+            Cleanup::NotAcquired
+        },
+        failures: Vec::new(),
+        server: None,
+        native: None,
+        compose: None,
+        docker_storage: Space::default(),
+        storage: Space::default(),
+        released: Vec::new(),
+        loopback_port: None,
+        original_error: None,
+    };
+    let result = (|| {
+        let parent = crate::local::check_paths(input).map_err(|_| Fault::Directory)?;
+        if recover.is_none() {
+            if cancel.load(Ordering::Acquire) {
+                return Err(Fault::Cancelled);
+            }
+            report.storage.observe(free(&parent))?;
+        }
+        let journal = Journal::open(input, &parent, recover, &mut report)?;
+        report.cleanup = Cleanup::Unverified;
+        report.original_error = journal.state.primary;
+        report.server.clone_from(&journal.state.server);
+        report.native.clone_from(&journal.state.native);
+        let mut lease = Lease {
+            input,
+            cancel,
+            deadline,
+            releasing: false,
+            journal,
+            server: None,
+            docker_root: None,
+            report: &mut report,
+        };
+        if recover.is_none() {
+            if let Err(e) = lease
+                .acquire()
+                .and_then(|mut verified| use_verified(&mut verified))
+            {
+                lease.report.primary(e);
+                lease.journal.state.primary = Some(e);
+            }
+            if lease.report.error.is_none() && lease.cancel.load(Ordering::Acquire) {
+                lease.report.primary(Fault::Cancelled);
+                lease.journal.state.primary = Some(Fault::Cancelled);
+            }
+        }
+        lease.report.loopback_port = Some(lease.journal.state.port).filter(|p| *p > 0);
+        lease.release();
+        lease.report.native.clone_from(&lease.journal.state.native);
+        lease
+            .report
+            .compose
+            .clone_from(&lease.journal.state.compose);
+        Ok(())
+    })();
+    if let Err(e) = result {
+        report.primary(e)
+    }
+    report.finish();
+    report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Config, Overrides};
+    use std::{cell::Cell, os::unix::fs::PermissionsExt};
+
+    thread_local! {
+        pub(super) static SPACE:Cell<Option<(usize,u64)>>=const{Cell::new(None)};
+        pub(super) static CANCEL_AT:Cell<Option<Phase>>=const{Cell::new(None)};
+    }
+
+    fn input(root: &Path) -> Resolved {
+        Config::parse("schema_version=1\netl_path='missing'\nrevision='HEAD'\noutput_root='unused'\nrows=1000\n")
+            .unwrap().resolve(root,Overrides{pg_bindir:Some("bin".into()),..Overrides::default()}).unwrap()
+    }
+
+    #[test]
+    fn disk_guard_before_and_during_provisioning() {
+        let mut space = Space::default();
+        assert_eq!(space.observe(None), Err(Fault::DiskUnknown));
+        for count in [0, 2] {
+            let d = tempfile::tempdir().unwrap();
+            SPACE.set(Some((count, 1)));
+            let r = check(&input(d.path()), &AtomicBool::new(false), None);
+            SPACE.set(None);
+            assert_eq!(r.error, Some(Fault::DiskLow));
+            if count == 0 {
+                assert_eq!(r.cleanup, Cleanup::NotAcquired);
+                assert!(!d.path().join(".etl-pg").exists())
+            } else {
+                assert_eq!(r.cleanup, Cleanup::Released);
+                assert!(!d.path().join(r.evidence.unwrap()).join("work").exists())
+            }
+        }
+    }
+
+    #[test]
+    fn cancellation_cannot_cancel_cleanup() {
+        for phase in [Phase::Prepare, Phase::Private, Phase::Init] {
+            let d = tempfile::tempdir().unwrap();
+            let bin = d.path().join("bin");
+            fs::create_dir(&bin).unwrap();
+            for name in ["postgres", "initdb", "psql"] {
+                let path = bin.join(name);
+                fs::write(
+                    &path,
+                    format!("#!/bin/sh\necho '{name} (PostgreSQL) 18.7'\n"),
+                )
+                .unwrap();
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap()
+            }
+            CANCEL_AT.set(Some(phase));
+            let report = check(&input(d.path()), &AtomicBool::new(false), None);
+            CANCEL_AT.set(None);
+            assert_eq!(report.execution, Execution::Cancelled);
+            assert_eq!(report.cleanup, Cleanup::Released);
+        }
+    }
+
+    #[test]
+    fn stale_process_identity_is_not_an_authorization() {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("20")
+            .spawn()
+            .unwrap();
+        let mut identity = process::Process::read(child.id()).unwrap().unwrap();
+        assert!(identity.alive().unwrap());
+        identity.start_ticks += 1;
+        assert_eq!(identity.alive(), Err(Fault::Identity));
+        assert!(child.try_wait().unwrap().is_none());
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+}

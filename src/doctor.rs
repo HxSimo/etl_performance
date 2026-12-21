@@ -19,7 +19,7 @@ use std::{
 };
 
 mod ducklake;
-mod postgres;
+pub(crate) mod postgres;
 
 struct Finding {
     name: &'static str,
@@ -54,7 +54,7 @@ fn failed(name: &'static str, error: Failure) -> Finding {
 }
 
 /// Only a bounded numeric version token may cross the subprocess boundary.
-fn version(output: &str, prefix: &str) -> Option<String> {
+pub(crate) fn version(output: &str, prefix: &str) -> Option<String> {
     let number = output
         .strip_prefix(prefix)?
         .split_ascii_whitespace()

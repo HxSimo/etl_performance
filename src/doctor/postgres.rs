@@ -9,14 +9,18 @@ use crate::{
 };
 use std::{env, path::Path};
 
-const SOCKET: &str = "unix:///var/run/docker.sock";
+pub(crate) const SOCKET: &str = "unix:///var/run/docker.sock";
 
-fn native(checks: &mut Checks, input: &Resolved, dir: &Path) {
+pub(crate) fn trusted(input: &Resolved, dir: &Path) -> bool {
     // A file supplied for inspection must not grant execution rights to
     // arbitrary programs under an attacker-chosen PostgreSQL directory.
-    let trusted = dir == Path::new(DEFAULT_BINDIR)
+    dir == Path::new(DEFAULT_BINDIR)
         || input.overrides().contains(&"pg_bindir")
-        || env::var_os("PATH").is_some_and(|p| env::split_paths(&p).any(|d| d == dir));
+        || env::var_os("PATH").is_some_and(|p| env::split_paths(&p).any(|d| d == dir))
+}
+
+fn native(checks: &mut Checks, input: &Resolved, dir: &Path) {
+    let trusted = trusted(input, dir);
     for name in NATIVE {
         let path = dir.join(name);
         if !trusted && probe::executable(&path) {

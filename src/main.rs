@@ -3,7 +3,7 @@ use clap::{
     error::{ContextKind, ErrorKind as ClapError},
 };
 use etl_performance::{
-    build,
+    build, cluster,
     config::{ErrorKind, Issue, Overrides, Resolved},
     doctor,
     environment::Environment,
@@ -25,7 +25,7 @@ use std::{
     version,
     about,
     bin_name = "etl-performance",
-    after_help = "No experiment is executed. Exit 0 for success, 1 for I/O errors, 2 for invalid input, 3 for failed prerequisite checks or build preparation."
+    after_help = "No experiment is executed. Exit 0 for success, 1 for I/O errors, 2 for invalid input, 3 for failed prerequisite checks or build or cluster preparation."
 )]
 struct Cli {
     /// Emit one JSON document, including on input errors.
@@ -41,6 +41,14 @@ enum Action {
     Plan(Input),
     /// Inspect local prerequisites offline without starting services.
     Doctor(Input),
+    /// Provision, verify and release one isolated cluster without ETL.
+    Cluster {
+        #[command(flatten)]
+        input: Input,
+        /// Reconcile an inactive run under this plan's output parent.
+        #[arg(long, value_name = "RUN_ID")]
+        recover: Option<String>,
+    },
     /// Build trusted committed ETL source offline. Executes Cargo build scripts and CLI help.
     Build {
         #[command(flatten)]
@@ -173,6 +181,11 @@ fn human_build(report: &build::Report<'_>) -> String {
 
 fn prepare(input: Input, json: bool, timeout: Duration) -> Result<u8, Issue> {
     let resolved = local::load(&input.path, input.overrides)?;
+    let cancel = cancellation("build")?;
+    build_report(resolved, json, timeout, cancel)
+}
+
+fn cancellation(field: &'static str) -> Result<Arc<AtomicBool>, Issue> {
     let cancel = Arc::new(AtomicBool::new(false));
     for signal in [
         signal_hook::consts::SIGINT,
@@ -180,13 +193,18 @@ fn prepare(input: Input, json: bool, timeout: Duration) -> Result<u8, Issue> {
         signal_hook::consts::SIGHUP,
     ] {
         signal_hook::flag::register(signal, Arc::clone(&cancel)).map_err(|_| {
-            Issue::new(
-                ErrorKind::Io,
-                "build",
-                "Cannot install cancellation handler.",
-            )
+            Issue::new(ErrorKind::Io, field, "Cannot install cancellation handler.")
         })?;
     }
+    Ok(cancel)
+}
+
+fn build_report(
+    resolved: Resolved,
+    json: bool,
+    timeout: Duration,
+    cancel: Arc<AtomicBool>,
+) -> Result<u8, Issue> {
     let io_error = |_| Issue::new(ErrorKind::Io, "stdout", "Cannot write the build report.");
     match build::prepare(&resolved, &cancel, timeout) {
         Ok(report) => {
@@ -233,6 +251,18 @@ fn execute(cli: Cli) -> Result<u8, Issue> {
     let (input, inspect) = match cli.command {
         Action::Plan(i) => (i, false),
         Action::Doctor(i) => (i, true),
+        Action::Cluster { input, recover } => {
+            let input = local::load_isolated(&input.path, input.overrides)?;
+            let cancel = cancellation("cluster")?;
+            let report = cluster::check(&input, &cancel, recover.as_deref());
+            write_output(
+                cli.json,
+                serde_json::json!({"cluster":&report, "overrides":input.overrides()}),
+                || report.summary(),
+            )
+            .map_err(|_| Issue::new(ErrorKind::Io, "stdout", "Cannot write the cluster report."))?;
+            return Ok(if report.passed { 0 } else { 3 });
+        }
         Action::Build {
             input,
             build_timeout_s,

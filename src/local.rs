@@ -34,6 +34,12 @@ pub fn load(path: &Path, overrides: Overrides) -> Result<Resolved, Issue> {
             "Unset PGSERVICE and PGSERVICEFILE for isolated experiments.",
         ));
     }
+    load_isolated(path, overrides)
+}
+
+/// Cluster helpers clear their entire environment before execution, including
+/// libpq service selectors. The observational commands retain the v1 check.
+pub fn load_isolated(path: &Path, overrides: Overrides) -> Result<Resolved, Issue> {
     let bad = |_| {
         Issue::new(
             ErrorKind::Io,
