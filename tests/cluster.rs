@@ -172,6 +172,9 @@ fn reconcile_partial_compose_and_cancellation_without_host_postgres() {
         );
         assert_eq!(report["cleanup"], "released", "{case} {report}");
         assert_eq!(fs::read_to_string(dir.path().join("state")).unwrap(), "{}");
+        if case == "partial" {
+            assert_eq!(counts(dir.path()), [0, 0, 0, 0, 2]);
+        }
     }
 }
 
@@ -197,6 +200,10 @@ fn wrong_compose_identity_never_authorizes_stop_or_deletion() {
         let state = fs::read_to_string(dir.path().join("state")).unwrap();
         assert!(state.contains("network") && state.contains("volume"));
         assert_eq!(state.contains("container"), case != "fail-cleanup");
+        if case != "fail-cleanup" {
+            assert!(calls(dir.path()).is_empty());
+            assert_eq!(last_snapshot(dir.path())["conflict"], "ownership");
+        }
         let blocked = cycle(dir.path(), &[]);
         assert_eq!(blocked["error"], "pending_recovery");
     }
@@ -215,58 +222,34 @@ fn server(system: u64, data: &str, socket: &str, port: u16, listen: &str) -> Val
 #[test]
 #[ignore = "uses a disposable loopback listener for the simulated Docker transport"]
 fn simulated_compose_cycles() {
-    use std::io::{Read, Write};
     let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
     for system in [111, 222, 333] {
-        let socket = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = socket.local_addr().unwrap().port();
-        let responder = std::thread::spawn(move || {
-            let (mut stream, _) = socket.accept().unwrap();
-            let mut request = [0; 8];
-            stream.read_exact(&mut request).unwrap();
-            assert_eq!(request, [0, 0, 0, 8, 4, 210, 22, 47]);
-            stream.write_all(b"N").unwrap();
-        });
-        fs::write(dir.path().join("system"), system.to_string()).unwrap();
-        fs::write(
-            dir.path().join("server"),
-            server(
-                system,
-                "/var/lib/postgresql/18/docker",
-                "/var/run/postgresql",
-                5432,
-                "*",
-            )
-            .to_string(),
-        )
-        .unwrap();
+        fs::write(root.join("calls"), "").unwrap();
+        docker_server(root, system, 1234);
         let case = if system == 333 { "fail-stop" } else { "ok" };
-        let report = fake_docker(dir.path(), case, port);
+        let report = served(root, case, Route::Good);
         assert_eq!(report["execution"], "succeeded", "{report}");
+        assert!(calls(root).iter().any(|s| s == "handoff"));
+        assert_eq!(report["server"]["system_identifier"], system.to_string());
+        assert_eq!(
+            counts(root),
+            [4, 2, 2, 1, if system == 333 { 0 } else { 3 }]
+        );
         if case == "fail-stop" {
             assert_eq!(report["passed"], false);
             assert_eq!(report["cleanup"]["failed"]["first"], "container");
-            fs::write(dir.path().join("case"), "ok").unwrap();
-            let recovered = Command::new(env!("CARGO_BIN_EXE_etl-performance"))
-                .current_dir(dir.path())
-                .env("PATH", dir.path())
-                .args([
-                    "cluster",
-                    "plan.toml",
-                    "--json",
-                    "--recover",
-                    report["run_id"].as_str().unwrap(),
-                ])
-                .output()
-                .unwrap();
-            let value: Value = serde_json::from_slice(&recovered.stdout).unwrap();
-            assert_eq!(value["cluster"]["cleanup"], "released", "{value}");
-            assert_eq!(fs::read_to_string(dir.path().join("state")).unwrap(), "{}");
+            fs::write(root.join("case"), "ok").unwrap();
+            fs::write(root.join("calls"), "").unwrap();
+            for _ in 0..2 {
+                let recovered = docker_recover(root, &report);
+                assert_eq!(recovered["cleanup"], "released", "{recovered}");
+                assert_eq!(counts(root), [1, 1, 0, 1, 3]);
+            }
         } else {
             assert_eq!(report["passed"], true, "{report}");
         }
-        assert_eq!(report["server"]["system_identifier"], system.to_string());
-        responder.join().unwrap();
+        assert_eq!(fs::read_to_string(root.join("state")).unwrap(), "{}");
     }
 }
 
@@ -294,7 +277,13 @@ fn fake_tools(dir: &Path) {
         })
         .unwrap();
     let status = Command::new("rustc")
-        .args(["--edition=2024", "tests/cluster/postmaster.rs", "-L"])
+        .args([
+            "--edition=2024",
+            "-C",
+            "strip=symbols",
+            "tests/cluster/postmaster.rs",
+            "-L",
+        ])
         .arg(format!("dependency={}", deps.display()))
         .arg("--extern")
         .arg(format!("signal_hook={}", hook.display()))
@@ -339,9 +328,11 @@ if sys.argv[1]=='--version':
     sys.exit()
 assert 'PGPASSWORD' not in os.environ and 'PGHOST' not in os.environ
 assert all(v in sys.argv for v in ['-X','-w','ON_ERROR_STOP=1'])
-assert 'BEGIN READ ONLY' in sys.argv[-1]
+assert 'BEGIN READ ONLY' in sys.argv[sys.argv.index('-c')+1]
+assert os.environ['PGREQUIREAUTH']=='scram-sha-256'
 root=pathlib.Path(__file__).parent
 case=(root/'case').read_text()
+with (root/'calls').open('a') as f: print('psql',file=f)
 obj=json.loads((root/'server').read_text())
 obj['settings'].update(port=sys.argv[sys.argv.index('-p')+1],data_directory=str(pathlib.Path('data').absolute()),unix_socket_directories=str(pathlib.Path('socket').absolute()))
 if case=='wrong-data': obj['settings']['data_directory']='/unrelated'
@@ -350,7 +341,12 @@ if case=='wrong-version':obj['settings']['server_version_num']='190000'
 if case=='wrong-start':obj['start_epoch_s']=1235
 if case=='slots':obj['slots']=1
 if case=='cancel-sql':os.kill(os.getppid(),15)
-print(json.dumps(obj))
+if case=='changed-proof' or (case=='before-signal' and (root/'calls').read_text().count('psql')==4):
+    p=pathlib.Path('data/postmaster.pid')
+    p.write_text(p.read_text().replace('\n1234\n','\n1235\n'))
+print(json.dumps(obj),flush=True)
+if '-f' in sys.argv and sys.stdin.read()=='\\q\n':
+    (root/'handoff').touch()
 "#,
     );
 }
@@ -373,12 +369,22 @@ fn simulated_native_cycles_and_failures() {
         "wrong-server",
         "wrong-version",
         "wrong-start",
+        "changed-proof",
+        "before-signal",
         "slots",
         "cancel-sql",
     ]
     .iter()
     .enumerate()
     {
+        let trial = tempfile::tempdir().unwrap();
+        let tools = root.join("bin");
+        let root = trial.path();
+        let bin = root.join("bin");
+        fs::create_dir(&bin).unwrap();
+        for name in ["postgres", "psql", "initdb"] {
+            fs::copy(tools.join(name), bin.join(name)).unwrap();
+        }
         let system = 100 + i as u64;
         plan(
             root,
@@ -396,8 +402,68 @@ fn simulated_native_cycles_and_failures() {
         )
         .unwrap();
         let report = cycle(root, &["--pg-bindir", "bin"]);
-        assert_eq!(report["cleanup"], "released", "{case} {report}");
         assert_eq!(report["passed"], *case == "ok", "{case} {report}");
+        if matches!(
+            *case,
+            "wrong-data" | "wrong-start" | "wrong-server" | "changed-proof" | "before-signal"
+        ) {
+            // The test process exits voluntarily only after the refusal.
+            let recover = cycle(
+                root,
+                &[
+                    "--pg-bindir",
+                    "bin",
+                    "--recover",
+                    report["run_id"].as_str().unwrap(),
+                ],
+            );
+            assert_eq!(recover["error"], "identity_conflict", "{recover}");
+            if *case == "before-signal" {
+                assert_eq!(report["failures"][0]["cause"], "identity_conflict");
+                assert_eq!(calls(&bin).len(), 4);
+                assert!(bin.join("handoff").exists());
+            } else {
+                assert_eq!(report["error"], "identity_conflict", "{report}");
+                assert_eq!(
+                    calls(&bin).len(),
+                    if *case == "wrong-server" { 2 } else { 1 }
+                );
+                assert!(!bin.join("handoff").exists());
+            }
+            assert!(!bin.join("signals").exists());
+            assert_eq!(
+                last_snapshot(root)["reference"]["system_identifier"],
+                system
+            );
+            assert_eq!(
+                cycle(root, &["--pg-bindir", "bin"])["error"],
+                "pending_recovery"
+            );
+            assert!(run_folder(root).join("work/data/postmaster.pid").exists());
+            fs::write(bin.join("finish"), "").unwrap();
+            for _ in 0..200 {
+                if bin.join("gone").exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(bin.join("gone").exists());
+            assert!(!bin.join("signals").exists());
+            continue;
+        }
+        assert_eq!(report["cleanup"], "released", "{case} {report}");
+        if matches!(*case, "wrong-version" | "slots" | "cancel-sql") {
+            assert_eq!(calls(&bin).len(), 1);
+        }
+        assert_eq!(
+            bin.join("signals").exists(),
+            report["native"]["postmaster"].is_object() && *case != "startup",
+            "{case} {report}"
+        );
+        if *case == "ok" {
+            assert_eq!(calls(&bin).len(), 4);
+            assert!(bin.join("handoff").exists());
+        }
         let expected = match *case {
             "ok" => {
                 assert_eq!(report["server"]["system_identifier"], system.to_string());
@@ -460,7 +526,14 @@ fn render_private_compose_file() {
     let pg = &rendered["services"]["pg"];
     assert_eq!(pg["pull_policy"], "never");
     assert_eq!(pg["ports"][0]["host_ip"], "127.0.0.1");
-    assert_eq!(pg["volumes"].as_array().unwrap().len(), 3);
+    assert_eq!(pg["volumes"].as_array().unwrap().len(), 4);
+    assert!(
+        pg["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["target"] == "/run/lab.socket" && m["read_only"] == true)
+    );
 }
 
 fn setup_helpers(root: &Path, case: &str) {
@@ -647,5 +720,385 @@ fn unknown_scope_and_collision_block_acquisition() {
         fs::write(scope.join("keep"), SECRET).unwrap();
         assert_eq!(cycle(dir.path(), &[])["passed"], false);
         assert_eq!(fs::read_to_string(scope.join("keep")).unwrap(), SECRET);
+    }
+}
+
+fn docker_server(root: &Path, system: u64, started: u64) {
+    fs::write(root.join("system"), system.to_string()).unwrap();
+    fs::write(root.join("started"), started.to_string()).unwrap();
+    let mut reply = server(
+        system,
+        "/var/lib/postgresql/18/docker",
+        "/var/run/postgresql",
+        5432,
+        "*",
+    );
+    reply["start_epoch_s"] = started.into();
+    fs::write(root.join("server"), reply.to_string()).unwrap();
+}
+
+fn calls(root: &Path) -> Vec<String> {
+    fs::read_to_string(root.join("calls"))
+        .unwrap_or_default()
+        .lines()
+        .map(String::from)
+        .collect()
+}
+
+fn docker_recover(root: &Path, report: &Value) -> Value {
+    let output = Command::new(env!("CARGO_BIN_EXE_etl-performance"))
+        .current_dir(root)
+        .env("PATH", root)
+        .args([
+            "cluster",
+            "plan.toml",
+            "--json",
+            "--recover",
+            report["run_id"].as_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(output.stderr.is_empty());
+    serde_json::from_slice::<Value>(&output.stdout).unwrap()["cluster"].clone()
+}
+
+// Counts psql invocations, returned private and host inspections, stop and rm.
+fn counts(root: &Path) -> [usize; 5] {
+    let calls = calls(root);
+    ["psql", "private", "host", "stop", "rm "]
+        .map(|s| calls.iter().filter(|v| v.starts_with(s)).count())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Route {
+    Good,
+    Closed,
+    Denied,
+    Gone,
+    Reassigned,
+    AuthRequest(u8),
+}
+
+fn served(root: &Path, case: &str, route: Route) -> Value {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        time::{Duration, Instant},
+    };
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let reply = fs::read_to_string(root.join("server")).unwrap();
+    let responder = std::thread::spawn(move || {
+        let mut listener = Some(listener);
+        for n in 0..2 {
+            let socket = listener.as_ref().unwrap();
+            socket.set_nonblocking(true).unwrap();
+            let limit = Instant::now() + Duration::from_secs(20);
+            let mut stream = loop {
+                match socket.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < limit =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5))
+                    }
+                    _ => panic!("missing host connection {n}"),
+                }
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            if n == 1 || route != Route::Good {
+                drop(listener.take());
+            }
+            if route == Route::Reassigned && n == 0 {
+                listener = Some(TcpListener::bind(addr).unwrap());
+            }
+            if let Route::AuthRequest(method) = route {
+                let mut header = [0; 4];
+                stream.read_exact(&mut header).unwrap();
+                let len = u32::from_be_bytes(header) as usize;
+                assert!((8..8192).contains(&len));
+                let mut startup = vec![0; len - 4];
+                stream.read_exact(&mut startup).unwrap();
+                assert!(startup.starts_with(&[0, 3, 0]));
+                // An impostor requests trust or a plaintext password.
+                stream
+                    .write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, method])
+                    .unwrap();
+                assert_eq!(stream.read(&mut header).unwrap(), 0);
+                return;
+            }
+            let mut request = [0; 8];
+            stream.read_exact(&mut request).unwrap();
+            assert_eq!(request, [0, 0, 0, 8, 4, 210, 22, 47]);
+            stream.write_all(b"N").unwrap();
+            if route == Route::Closed {
+                return;
+            }
+            let mut marker = [0; 11];
+            stream.read_exact(&mut marker).unwrap();
+            assert_eq!(&marker, b"test-client");
+            if route == Route::Denied {
+                stream.write_all(b"denied\n").unwrap();
+                return;
+            }
+            let mut data: Value = serde_json::from_str(&reply).unwrap();
+            if route == Route::Reassigned && n == 1 {
+                data["system_identifier"] = "444".into();
+            }
+            writeln!(stream, "verified {data}").unwrap();
+            let mut rest = Vec::new();
+            stream.read_to_end(&mut rest).unwrap();
+            assert!(rest.is_empty());
+            if route == Route::Gone {
+                return;
+            }
+        }
+    });
+    let r = fake_docker(root, case, addr.port());
+    responder.join().unwrap();
+    r
+}
+
+#[test]
+#[ignore = "uses a disposable loopback listener"]
+fn regression_closed_listener_is_not_endpoint_proof() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    docker_server(root, 333, 1234);
+    let r = served(root, "ok", Route::Closed);
+    eprintln!(
+        "closed listener: passed={}, cleanup={}, calls={:?}",
+        r["passed"],
+        r["cleanup"],
+        calls(root)
+    );
+    assert_eq!(r["passed"], false);
+    assert_eq!(r["error"], "transport");
+    assert_eq!(r["cleanup"], "released");
+    assert_eq!(counts(root), [3, 2, 0, 1, 3]);
+}
+
+#[test]
+#[ignore = "uses a disposable loopback listener"]
+fn regression_recovery_checks_history_before_sql_and_stop() {
+    for (system, started) in [(444, 1234), (333, 1235)] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        docker_server(root, 333, 1234);
+        let first = served(root, "fail-stop", Route::Good);
+        assert_eq!(first["execution"], "succeeded");
+        assert_eq!(first["cleanup"]["failed"]["first"], "container");
+        fs::write(root.join("case"), "ok").unwrap();
+        fs::write(root.join("calls"), "").unwrap();
+        let objects = fs::read(root.join("state")).unwrap();
+        docker_server(root, system, started);
+        let recovery = docker_recover(root, &first);
+        let remaining = fs::read(root.join("state")).unwrap();
+        let second = docker_recover(root, &first);
+        eprintln!(
+            "(333,1234) to ({system},{started}): passed={}, cleanup={}, calls={:?}, intact={}, second passed={}",
+            recovery["passed"],
+            recovery["cleanup"],
+            calls(root),
+            objects == remaining,
+            second["passed"]
+        );
+        assert_eq!(recovery["passed"], false);
+        assert!(calls(root).is_empty());
+        assert_eq!(objects, remaining);
+        assert_eq!(second["passed"], false);
+        assert_eq!(
+            last_snapshot(root)["conflict"]["independent"],
+            serde_json::json!({"system_identifier":system,"started":started})
+        );
+        assert_frozen(root, &recovery);
+    }
+}
+
+fn last_snapshot(root: &Path) -> Value {
+    let journal = fs::read_to_string(run_folder(root).join("journal.jsonl")).unwrap();
+    let password = fs::read_to_string(run_folder(root).join("work/pass")).unwrap();
+    assert!(!journal.contains(password.trim()) && !journal.contains(SECRET));
+    serde_json::from_str::<Value>(journal.lines().last().unwrap()).unwrap()[2].clone()
+}
+
+fn assert_frozen(root: &Path, r: &Value) {
+    assert_eq!(r["passed"], false);
+    assert!(r["cleanup"]["failed"].is_object(), "{r}");
+    let snapshot = last_snapshot(root);
+    assert!(!snapshot["conflict"].is_null());
+    assert_eq!(snapshot["phase"], "unresolved");
+    assert_eq!(snapshot["reference"]["system_identifier"], 333);
+    assert_eq!(snapshot["reference"]["started"], 1234);
+    assert_eq!(snapshot["released"], r["released"]);
+    assert_eq!(snapshot["helper"], Value::Null);
+    assert_eq!(snapshot["helper_intent"], false);
+    let mut objects: Value =
+        serde_json::from_str(&fs::read_to_string(root.join("state")).unwrap()).unwrap();
+    assert_eq!(objects.as_object().unwrap().len(), 3);
+    assert_eq!(objects["container"]["State"]["Running"], true);
+    let before = calls(root);
+    for missing in [false, true] {
+        if missing {
+            objects.as_object_mut().unwrap().remove("container");
+            fs::write(root.join("state"), objects.to_string()).unwrap();
+        }
+        let repeated = docker_recover(root, r);
+        assert_eq!(repeated["passed"], false);
+        assert_eq!(repeated["error"], "identity_conflict");
+        assert_eq!(repeated["original_error"], snapshot["primary"]);
+        assert_eq!(repeated["released"], snapshot["released"]);
+        assert_eq!(last_snapshot(root), snapshot);
+        assert_eq!(calls(root), before);
+        assert_eq!(cycle(root, &[])["error"], "pending_recovery");
+    }
+}
+
+#[test]
+fn first_sql_and_between_inspections_conflicts_freeze_every_dependent_object() {
+    for case in ["first", "between"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        docker_server(root, 333, 1234);
+        if case == "first" {
+            let path = root.join("server");
+            let mut wrong: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            wrong["system_identifier"] = "444".into();
+            wrong["settings"]["server_version_num"] = "190000".into();
+            fs::write(path, wrong.to_string()).unwrap();
+        }
+        let r = fake_docker(root, case, 54321);
+        assert_eq!(r["error"], "identity_conflict", "{r}");
+        assert_eq!(counts(root), [1, 1, 0, 0, 0]);
+        assert_eq!(r["released"], serde_json::json!(["child"]));
+        let source = if case == "first" {
+            "sql"
+        } else {
+            "independent"
+        };
+        assert_eq!(
+            last_snapshot(root)["conflict"][source]["system_identifier"],
+            444
+        );
+        assert_frozen(root, &r);
+    }
+}
+
+#[test]
+fn recovery_pins_both_control_fields_and_retries_only_missing_proof() {
+    for (sys, started) in [(444, 1234), (333, 1235), (333, 1234)] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        docker_server(root, 333, 1234);
+        // Interrupt the second gate before any need for TCP in the default suite.
+        let first = fake_docker(root, "offline-fail-stop", 54321);
+        assert_eq!(first["error"], "helper", "{first}");
+        assert_eq!(first["cleanup"]["failed"]["first"], "container", "{first}");
+        assert_eq!(first["server"]["system_identifier"], "333");
+        assert_eq!(counts(root), [2, 2, 0, 1, 0]);
+        fs::write(root.join("calls"), "").unwrap();
+        docker_server(root, sys, started);
+        let retry = (sys, started) == (333, 1234);
+        fs::write(root.join("case"), if retry { "unproven" } else { "ok" }).unwrap();
+        let recovery = docker_recover(root, &first);
+        assert_eq!(recovery["original_error"], "helper");
+        assert_eq!(recovery["previous_failures"], first["failures"]);
+        assert_eq!(recovery["server"], first["server"]);
+        assert!(calls(root).is_empty());
+        if retry {
+            assert_eq!(recovery["passed"], false);
+            assert!(last_snapshot(root)["conflict"].is_null());
+            fs::write(root.join("case"), "ok").unwrap();
+            for _ in 0..2 {
+                let retry = docker_recover(root, &first);
+                assert_eq!(retry["cleanup"], "released", "{retry}");
+                assert_eq!(counts(root), [1, 1, 0, 1, 3]);
+            }
+        } else {
+            assert_eq!(recovery["error"], "identity_conflict");
+            assert_frozen(root, &recovery);
+        }
+    }
+}
+
+#[test]
+#[ignore = "uses disposable host loopback listeners"]
+fn simulated_route_refusal_reassignment_and_last_stop_gate() {
+    for (route, case, expected) in [
+        (Route::Denied, "ok", [3, 2, 0, 1, 3]),
+        (Route::Gone, "ok", [3, 2, 1, 1, 3]),
+        (Route::Reassigned, "ok", [3, 1, 2, 0, 0]),
+        (Route::Good, "before-stop", [4, 2, 2, 0, 0]),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        docker_server(root, 333, 1234);
+        let r = served(root, case, route);
+        assert_eq!(r["passed"], false, "{route:?} {r}");
+        assert_eq!(counts(root), expected, "{route:?} {r}");
+        assert_eq!(
+            calls(root).iter().any(|s| s == "handoff"),
+            case == "before-stop"
+        );
+        if expected[3] == 0 {
+            assert_frozen(root, &r);
+        } else {
+            assert_eq!(r["error"], "transport");
+            assert_eq!(r["cleanup"], "released");
+            assert_eq!(fs::read_to_string(root.join("state")).unwrap(), "{}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "set LAB_PSQL to a trusted local 18.7 client for a test-only loopback peer"]
+fn libpq_rejects_plaintext_and_unauthenticated_peers() {
+    let exe = std::env::var("LAB_PSQL").unwrap();
+    let version = Command::new(&exe)
+        .env_clear()
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(version.stdout.starts_with(b"psql (PostgreSQL) 18.7 "));
+    for method in [3, 0] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        docker_server(root, 333, 1234);
+        fs::write(root.join("psql"), &exe).unwrap();
+        let r = served(root, "libpq", Route::AuthRequest(method));
+        assert_eq!(r["error"], "transport", "{r}");
+        assert_eq!(counts(root), [3, 2, 0, 1, 3]);
+        assert_eq!(r["cleanup"], "released");
+        assert!(!calls(root).iter().any(|s| s == "handoff"));
+    }
+}
+
+#[test]
+fn already_stopped_recovery_checks_last_container_start_before_removal() {
+    for changed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        docker_server(root, 333, 1234);
+        let first = fake_docker(root, "offline-fail-stop", 54321);
+        assert_eq!(first["server"]["system_identifier"], "333");
+        let path = root.join("state");
+        let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        state["network"]["Containers"] = serde_json::json!({});
+        state["container"]["State"] = serde_json::json!({"Running":false,"Pid":0,"Status":"exited","StartedAt":if changed {"tomorrow"} else {"today"}});
+        fs::write(&path, state.to_string()).unwrap();
+        fs::write(root.join("calls"), "").unwrap();
+        fs::write(root.join("case"), "ok").unwrap();
+        let r = docker_recover(root, &first);
+        if changed {
+            assert_eq!(r["error"], "identity_conflict", "{r}");
+            assert_eq!(fs::read_to_string(path).unwrap(), state.to_string());
+            assert!(calls(root).is_empty());
+        } else {
+            assert_eq!(r["cleanup"], "released", "{r}");
+            assert_eq!(counts(root), [0, 0, 0, 0, 3]);
+            assert_eq!(fs::read_to_string(path).unwrap(), "{}");
+        }
     }
 }

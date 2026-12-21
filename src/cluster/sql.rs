@@ -24,6 +24,21 @@ pub(super) fn options() -> Vec<String> {
         .collect()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Stamp {
+    pub system_identifier: u64,
+    pub started: u64,
+}
+
+impl Identity {
+    pub fn stamp(&self) -> Stamp {
+        Stamp {
+            system_identifier: self.system_identifier,
+            started: self.started,
+        }
+    }
+}
+
 pub(super) struct Identity {
     pub data: PathBuf,
     pub socket: PathBuf,
@@ -43,6 +58,13 @@ pub(super) struct Server {
 }
 
 impl Server {
+    pub fn stamp(&self) -> Option<Stamp> {
+        Some(Stamp {
+            system_identifier: self.system_identifier.parse().ok()?,
+            started: self.start_epoch_s,
+        })
+    }
+
     pub fn matches(&self, id: &Identity) -> bool {
         self.system_identifier == id.system_identifier.to_string()
             && self.start_epoch_s == id.started
@@ -94,9 +116,30 @@ pub(super) fn psql(host: &str, port: u16) -> Vec<String> {
     .to_vec()
 }
 
-pub(super) fn verify(text: &str, id: &Identity) -> Result<Server> {
-    let mut server: Server = serde_json::from_str(text).map_err(|_| Fault::Identity)?;
+pub(super) fn verify(mut server: Server, id: &Identity) -> Result<Server> {
+    if !server.matches(id) {
+        return Err(Fault::IdentityConflict);
+    }
     let settings = &mut server.settings;
+    let port = id.port.to_string();
+    let expected = [
+        ("data_directory", id.data.to_str().ok_or(Fault::Directory)?),
+        (
+            "unix_socket_directories",
+            id.socket.to_str().ok_or(Fault::Directory)?,
+        ),
+        ("port", port.as_str()),
+        ("listen_addresses", id.listen),
+    ];
+    if expected
+        .iter()
+        .any(|(key, value)| settings.get(*key).is_some_and(|s| s != value))
+    {
+        return Err(Fault::IdentityConflict);
+    }
+    if expected.iter().any(|(key, _)| !settings.contains_key(*key)) {
+        return Err(Fault::Identity);
+    }
     let version = settings
         .get("server_version")
         .and_then(|v| crate::doctor::version(v, ""));
@@ -104,17 +147,6 @@ pub(super) fn verify(text: &str, id: &Identity) -> Result<Server> {
         || settings.get("server_version_num").map(String::as_str) != Some("180007")
     {
         return Err(Fault::WrongVersion);
-    }
-    if server.system_identifier != id.system_identifier.to_string()
-        || id.system_identifier == 0
-        || server.start_epoch_s != id.started
-        || id.started == 0
-        || settings.get("data_directory").map(Path::new) != Some(&id.data)
-        || settings.get("unix_socket_directories").map(Path::new) != Some(&id.socket)
-        || settings.get("port") != Some(&id.port.to_string())
-        || settings.get("listen_addresses").map(String::as_str) != Some(id.listen)
-    {
-        return Err(Fault::Identity);
     }
     if server.slots != 0 {
         return Err(Fault::Slots);
@@ -160,7 +192,7 @@ mod tests {
         }
         let correct =
             json!({"system_identifier":"14","start_epoch_s":12,"slots":0,"settings":settings});
-        verify(&correct.to_string(), &id).unwrap();
+        verify(serde_json::from_value(correct.clone()).unwrap(), &id).unwrap();
         for (k, v) in [
             ("port", "5432"),
             ("server_version_num", "190000"),
@@ -174,7 +206,7 @@ mod tests {
         ] {
             let mut bad = correct.clone();
             bad["settings"][k] = json!(v);
-            assert!(verify(&bad.to_string(), &id).is_err());
+            assert!(verify(serde_json::from_value(bad).unwrap(), &id).is_err());
         }
         for (k, v) in [
             ("system_identifier", json!("15")),
@@ -183,7 +215,7 @@ mod tests {
         ] {
             let mut bad = correct.clone();
             bad[k] = v;
-            assert!(verify(&bad.to_string(), &id).is_err());
+            assert!(verify(serde_json::from_value(bad).unwrap(), &id).is_err());
         }
     }
 }

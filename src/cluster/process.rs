@@ -74,7 +74,10 @@ pub(super) fn command(path: &Path, work: &Path, token: &str) -> Command {
     cmd
 }
 
-fn capture(child: &mut Child, mut check: impl FnMut() -> Result<()>) -> Result<String> {
+fn capture(
+    child: &mut Child,
+    mut check: impl FnMut(&mut Child, &[u8]) -> Result<()>,
+) -> Result<String> {
     let mut stdout = child.stdout.take().ok_or(Fault::Helper)?;
     fcntl_setfl(
         &stdout,
@@ -85,7 +88,7 @@ fn capture(child: &mut Child, mut check: impl FnMut() -> Result<()>) -> Result<S
     let mut buf = [0; 8192];
     let mut exited = false;
     loop {
-        check()?;
+        check(child, &bytes)?;
         match stdout.read(&mut buf) {
             Ok(n) if n > 0 => {
                 if bytes.len() + n > 256 * 1024 {
@@ -100,20 +103,32 @@ fn capture(child: &mut Child, mut check: impl FnMut() -> Result<()>) -> Result<S
         if exited {
             return String::from_utf8(bytes).map_err(|_| Fault::Helper);
         }
-        exited = waitid(
-            WaitId::Pid(Pid::from_child(child)),
-            WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
-        )
-        .map_err(|_| Fault::Helper)?
-        .is_some();
+        exited = finished(child)?;
         if !exited {
             thread::sleep(Duration::from_millis(5))
         }
     }
 }
 
+pub(super) fn finished(child: &Child) -> Result<bool> {
+    waitid(
+        WaitId::Pid(Pid::from_child(child)),
+        WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+    )
+    .map(|status| status.is_some())
+    .map_err(|_| Fault::Helper)
+}
+
 impl Lease<'_> {
     pub(super) fn helper(&mut self, cmd: &mut Command) -> Result<String> {
+        self.observe_helper(cmd, |_, _, _| Ok(()))
+    }
+
+    pub(super) fn observe_helper(
+        &mut self,
+        cmd: &mut Command,
+        mut poll: impl FnMut(&mut Self, &mut Child, &[u8]) -> Result<()>,
+    ) -> Result<String> {
         self.guard()?;
         let phase = self.journal.state.phase;
         self.journal.state.helper_intent = true;
@@ -127,7 +142,10 @@ impl Lease<'_> {
         let output = (|| {
             self.journal.state.helper = Process::read(child.id())?;
             self.journal.record(phase)?;
-            capture(&mut child, || self.guard())
+            capture(&mut child, |child, bytes| {
+                self.guard()?;
+                poll(self, child, bytes)
+            })
         })();
         // The unreaped direct child reserves this process group even on error.
         let killed = kill_process_group(pid, Signal::KILL);
@@ -149,7 +167,7 @@ impl Lease<'_> {
         }
         self.journal.state.helper = None;
         self.journal.state.helper_intent = false;
-        let recorded = self.journal.record(phase);
+        let recorded = self.journal.record(self.journal.state.phase);
         let output = output?;
         recorded?;
         if !status.is_some_and(|s| s.success()) {

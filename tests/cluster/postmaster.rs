@@ -43,9 +43,19 @@ fn main() {
         format!("{pid}\n{data}\n1234\n{port}\n{socket}\n127.0.0.1\n0 0\n{status}\n"),
     )
     .unwrap();
-    while !done.load(Ordering::Acquire) {
+    let exe = env::current_exe().unwrap();
+    let bin = exe.parent().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !done.load(Ordering::Acquire)
+        && !bin.join("finish").exists()
+        && std::time::Instant::now() < deadline
+    {
         std::thread::sleep(Duration::from_millis(10))
+    }
+    if done.load(Ordering::Acquire) {
+        fs::write(bin.join("signals"), "SIGINT").unwrap();
     }
     fs::remove_file("postmaster.pid").unwrap();
     fs::remove_file(path).unwrap();
+    fs::write(bin.join("gone"), "").unwrap();
 }

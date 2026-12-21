@@ -6,7 +6,10 @@ use std::{
     collections::BTreeMap,
     fs::{File, OpenOptions},
     io::{BufRead, BufReader, Read, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    os::unix::{
+        fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt},
+        net::UnixListener,
+    },
 };
 
 pub(super) fn uid() -> u32 {
@@ -111,6 +114,13 @@ pub(super) struct State {
     pub helper: Option<Process>,
     pub helper_intent: bool,
     pub server: Option<sql::Server>,
+    // Omit absent additions so earlier v1 snapshots still hash identically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<sql::Stamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<Conflict>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<FileId>,
     pub primary: Option<Fault>,
     pub failures: Vec<Failure>,
 }
@@ -167,6 +177,19 @@ fn read(root: &Path, scope: FileId) -> Result<(State, Digest256)> {
             || fs::read(root.join(MARKER))? != state.token.as_bytes()
         {
             return Err(Fault::InterruptedJournal);
+        }
+        // Before separate conflict records, an identity failure on the final
+        // inspection could be followed by destruction and even a later
+        // "released" snapshot. Absence can no longer resolve that ambiguity.
+        if state.reference.is_none()
+            && state.server.is_some()
+            && state.released.contains(&Resource::Cluster)
+            && state
+                .failures
+                .iter()
+                .any(|f| f.resource == Resource::Slots && f.cause == Fault::Identity)
+        {
+            return Err(Fault::UnverifiedHistory);
         }
         chain = Digest256::of(&line);
         last = Some(state);
@@ -245,7 +268,10 @@ impl Journal {
                         report.run_id = Some(id.into());
                     }
                 })?;
-                if prior.phase != Phase::Released || !absent(&path.join("work"))? {
+                if prior.conflict.is_some()
+                    || prior.phase != Phase::Released
+                    || !absent(&path.join("work"))?
+                {
                     report.evidence = Some(Path::new(SCOPE).join(&prior.run));
                     report.run_id = Some(prior.run);
                     report.cleanup = Cleanup::Unverified;
@@ -302,6 +328,9 @@ impl Journal {
                     helper: None,
                     helper_intent: false,
                     server: None,
+                    reference: None,
+                    conflict: None,
+                    route: None,
                     primary: None,
                     failures: vec![],
                 },
@@ -325,6 +354,31 @@ impl Journal {
             j.record(Phase::Intent)?
         }
         Ok(j)
+    }
+
+    fn route_id(&self) -> Result<FileId> {
+        let m = self.work.join("socket/.s.PGSQL.5432").symlink_metadata()?;
+        if !m.file_type().is_socket() || m.uid() != uid() || m.nlink() != 1 {
+            return Err(Fault::Directory);
+        }
+        Ok(FileId::from(&m))
+    }
+
+    pub fn has_socket_dir(&self) -> bool {
+        self.state.entries.contains_key("socket")
+    }
+
+    pub fn bind_route(&mut self) -> Result<UnixListener> {
+        self.validate()?;
+        self.state.pending_entry = Some("socket/.s.PGSQL.5432".into());
+        self.record(self.state.phase)?;
+        let listener = UnixListener::bind(self.work.join("socket/.s.PGSQL.5432"))
+            .map_err(|_| Fault::Directory)?;
+        self.state.route = Some(self.route_id()?);
+        self.state.pending_entry = None;
+        self.record(self.state.phase)?;
+        listener.set_nonblocking(true)?;
+        Ok(listener)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -358,6 +412,11 @@ impl Journal {
                     {
                         return Err(Fault::Directory);
                     }
+                }
+                if let Some(id) = s.route
+                    && self.route_id()? != id
+                {
+                    return Err(Fault::Directory);
                 }
                 if fs::read(self.work.join("token"))? != s.token.as_bytes() {
                     return Err(Fault::Identity);
@@ -418,7 +477,7 @@ impl Journal {
                     return Err(Fault::Directory);
                 }
             }
-            check_tree(&self.work, self.state.root.dev, deadline)?;
+            check_tree(&self.work, self.state.root.dev, deadline, self.state.route)?;
             self.validate()?;
             fs::remove_dir_all(&self.work)?;
             File::open(&self.root)?.sync_all()?;
@@ -440,18 +499,21 @@ pub(super) fn absent(path: &Path) -> Result<bool> {
     }
 }
 
-fn check_tree(path: &Path, dev: u64, deadline: Instant) -> Result<()> {
+fn check_tree(path: &Path, dev: u64, deadline: Instant, route: Option<FileId>) -> Result<()> {
     for entry in fs::read_dir(path)? {
         if Instant::now() >= deadline {
             return Err(Fault::Deadline);
         }
         let entry = entry?;
         let m = entry.metadata()?;
+        if m.file_type().is_socket() && route == Some(FileId::from(&m)) && m.nlink() == 1 {
+            continue;
+        }
         if m.dev() != dev || m.uid() != uid() || !(m.is_dir() || (m.is_file() && m.nlink() == 1)) {
             return Err(Fault::Directory);
         }
         if m.is_dir() {
-            check_tree(&entry.path(), dev, deadline)?
+            check_tree(&entry.path(), dev, deadline, route)?
         }
     }
     Ok(())

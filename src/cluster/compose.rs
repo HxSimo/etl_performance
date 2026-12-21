@@ -3,8 +3,7 @@
 use super::*;
 use crate::{doctor::postgres::SOCKET, probe};
 use serde_json::{Value, json};
-use std::io::{Read, Write};
-use std::net::{Ipv4Addr, TcpStream};
+use std::{net::Ipv4Addr, process::Command};
 
 const MOUNT: &str = "/var/lib/postgresql";
 const DATA: &str = "/var/lib/postgresql/18/docker";
@@ -124,6 +123,7 @@ fn manifest(j: &Journal, image: &str) -> Value {
                 "POSTGRES_INITDB_ARGS":"--locale=C --encoding=UTF8 --auth-host=scram-sha-256 --auth-local=trust",
                 "POSTGRES_HOST_AUTH_METHOD":"scram-sha-256","TZ":"UTC","LC_ALL":"C"},
             "volumes":[{"type":"volume","source":"data","target":MOUNT,"volume":{"nocopy":true}},
+                {"type":"bind","source":"./socket","target":"/run/lab.socket","read_only":true,"bind":{"create_host_path":false}},
                 {"type":"bind","source":"./pass","target":"/run/lab.pass","read_only":true,"bind":{"create_host_path":false}},
                 {"type":"bind","source":"./pgpass","target":"/run/lab.pgpass","read_only":true,"bind":{"create_host_path":false}}],
             "networks":["private"],"ports":[{"target":5432,"host_ip":"127.0.0.1","protocol":"tcp"}],
@@ -144,25 +144,33 @@ fn names(resource: Resource) -> (&'static str, &'static str) {
 }
 
 fn labels(j: &Journal, labels: &Value) -> Result<()> {
+    if !labels.is_object() {
+        return Err(Fault::Identity);
+    }
     if labels[OWNER] != owner(&j.state)
         || labels[RUN] != j.state.run
         || labels["com.docker.compose.project"] != project(&j.state)
     {
-        return Err(Fault::Identity);
+        return Err(Fault::IdentityConflict);
     }
     Ok(())
 }
 
 fn remember<T: PartialEq + Clone>(slot: &mut Option<T>, value: T) -> Result<()> {
     if slot.get_or_insert(value.clone()) != &value {
-        return Err(Fault::Identity);
+        return Err(Fault::IdentityConflict);
     }
     Ok(())
 }
 
-fn mounts(c: &Value, work: &Path, volume: &str) -> Result<()> {
+fn mounts(c: &Value, j: &Journal, volume: &str) -> Result<()> {
     let mounts = c["Mounts"].as_array().ok_or(Fault::Mount)?;
-    if mounts.len() != 3
+    // Older v1 journals have no relay mount. They can only be recovered.
+    let mut files = vec!["pass", "pgpass"];
+    if j.has_socket_dir() {
+        files.push("socket");
+    }
+    if mounts.len() != files.len() + 1
         || !mounts.iter().any(|m| {
             m["Type"] == "volume"
                 && m["Name"] == volume
@@ -172,10 +180,10 @@ fn mounts(c: &Value, work: &Path, volume: &str) -> Result<()> {
     {
         return Err(Fault::Mount);
     }
-    for file in ["pass", "pgpass"] {
+    for file in files {
         if !mounts.iter().any(|m| {
             m["Type"] == "bind"
-                && m["Source"].as_str().map(Path::new) == Some(&work.join(file))
+                && m["Source"].as_str().map(Path::new) == Some(&j.work.join(file))
                 && m["Destination"] == format!("/run/lab.{file}")
                 && m["RW"] == false
         }) {
@@ -228,7 +236,7 @@ fn container(j: &Journal, c: &Value, ev: &mut Evidence) -> Result<bool> {
     {
         return Err(Fault::Port);
     }
-    mounts(c, &j.work, &ev.volume.as_ref().ok_or(Fault::Mount)?.name)?;
+    mounts(c, j, &ev.volume.as_ref().ok_or(Fault::Mount)?.name)?;
     ev.effective_limits = Some(Limits {
         nano_cpus: CPU,
         memory_bytes: MEMORY,
@@ -236,9 +244,15 @@ fn container(j: &Journal, c: &Value, ev: &mut Evidence) -> Result<bool> {
     });
     remember(&mut ev.container, full_id(&c["Id"])?)?;
     let running = c["State"]["Running"].as_bool().ok_or(Fault::Identity)?;
+    if let Some(started) = &ev.started {
+        let last = c["State"]["StartedAt"].as_str().ok_or(Fault::Identity)?;
+        if c["RestartCount"] != 0 || Digest256::of(last.as_bytes()) != started.started_at_sha256 {
+            return Err(Fault::IdentityConflict);
+        }
+    }
     if running {
         if !ev.launch_intent || c["RestartCount"] != 0 {
-            return Err(Fault::Identity);
+            return Err(Fault::IdentityConflict);
         }
         let networks = c["NetworkSettings"]["Networks"]
             .as_object()
@@ -247,7 +261,7 @@ fn container(j: &Journal, c: &Value, ev: &mut Evidence) -> Result<bool> {
             .get(&format!("{}-net", ev.project))
             .ok_or(Fault::Identity)?;
         if networks.len() != 1 || Some(full_id(&net["NetworkID"])?) != ev.network {
-            return Err(Fault::Identity);
+            return Err(Fault::IdentityConflict);
         }
         let pid = c["State"]["Pid"]
             .as_u64()
@@ -276,7 +290,7 @@ fn container(j: &Journal, c: &Value, ev: &mut Evidence) -> Result<bool> {
 }
 
 impl Lease<'_> {
-    fn docker(&mut self, argv: &[&str]) -> Result<String> {
+    fn docker_command(&self, argv: &[&str]) -> Result<Command> {
         let path = probe::search("docker")
             .ok_or(Fault::MissingTool)?
             .canonicalize()?;
@@ -285,7 +299,11 @@ impl Lease<'_> {
             .env("COMPOSE_DISABLE_ENV_FILE", "1")
             .args(["--host", SOCKET])
             .args(argv);
-        self.helper(&mut cmd)
+        Ok(cmd)
+    }
+
+    fn docker(&mut self, argv: &[&str]) -> Result<String> {
+        self.helper(&mut self.docker_command(argv)?)
     }
 
     fn daemon(&mut self) -> Result<Digest256> {
@@ -372,7 +390,20 @@ impl Lease<'_> {
                 remember(&mut ev.volume, Volume { name, identity })?;
             }
             Resource::Container => {
-                container(&self.journal, &obj, &mut ev)?;
+                if let Err(e) = container(&self.journal, &obj, &mut ev) {
+                    // Keep the specific diagnostic for the first bad manifest.
+                    // A missing inspect response is not a contrary observation.
+                    if obj["Image"].as_str().is_some_and(|v| v != ev.image_id)
+                        || obj["Config"]["Image"]
+                            .as_str()
+                            .is_some_and(|v| v != ev.repository_digest)
+                        || (e == Fault::Mount && obj["Mounts"].is_array() && ev.volume.is_some())
+                        || (e == Fault::Port && obj["HostConfig"]["PortBindings"].is_object())
+                    {
+                        self.conflict(Conflict::Ownership);
+                    }
+                    return Err(e);
+                }
             }
             _ => unreachable!(),
         }
@@ -383,7 +414,7 @@ impl Lease<'_> {
 
     fn project_objects(&mut self) -> Result<Value> {
         if self.daemon()? != self.ev()?.daemon {
-            return Err(Fault::Identity);
+            return Err(Fault::IdentityConflict);
         }
         if self.report.recovery && !self.exists(Resource::Container)? {
             self.prove_absent(Resource::Container)?;
@@ -405,6 +436,9 @@ impl Lease<'_> {
             "{{.ID}}",
         ])?;
         if Some(attached.trim()) != self.ev()?.container.as_deref() {
+            if !attached.trim().is_empty() {
+                return Err(Fault::IdentityConflict);
+            }
             return Err(Fault::Mount);
         }
         if c["State"]["Running"] == true {
@@ -416,7 +450,7 @@ impl Lease<'_> {
                     .get(id)
                     .is_none_or(|peer| peer["EndpointID"] != started.endpoint_id)
             {
-                return Err(Fault::Identity);
+                return Err(Fault::IdentityConflict);
             }
         }
         Ok(c)
@@ -461,6 +495,7 @@ impl Lease<'_> {
         self.journal.add("pass", format!("{secret}\n").as_bytes())?;
         self.journal
             .add("pgpass", format!("*:*:*:postgres:{secret}\n").as_bytes())?;
+        self.journal.add("socket", b"")?;
         let file = manifest(&self.journal, &reference).to_string();
         self.journal.add("compose.json", file.as_bytes())?;
         self.journal.state.compose = Some(Evidence {
@@ -508,7 +543,7 @@ impl Lease<'_> {
         self.step(Phase::Waiting)?;
         self.docker(&["container", "start", &id])?;
         loop {
-            match self.compose_gate() {
+            match self.gate() {
                 Ok(_) => break,
                 Err(Fault::Readiness) => self.pause()?,
                 Err(e) => return Err(e),
@@ -516,7 +551,11 @@ impl Lease<'_> {
         }
         let port = self.ev()?.loopback_port.ok_or(Fault::Port)?;
         self.journal.state.port = port;
-        self.loopback(port)?;
+        Ok(())
+    }
+
+    pub(super) fn record_listener(&mut self) -> Result<()> {
+        let port = self.journal.state.port;
         self.journal
             .state
             .compose
@@ -526,46 +565,22 @@ impl Lease<'_> {
         Ok(())
     }
 
-    fn loopback(&mut self, port: u16) -> Result<()> {
-        self.guard()?;
-        let limit =
-            Duration::from_secs(2).min(self.deadline.saturating_duration_since(Instant::now()));
-        let mut connection = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), limit)
-            .map_err(|_| Fault::Port)?;
-        connection.set_read_timeout(Some(limit))?;
-        connection.set_write_timeout(Some(limit))?;
-        // A pre-authentication SSLRequest carries no credentials or SQL.
-        connection.write_all(&[0, 0, 0, 8, 4, 210, 22, 47])?;
-        let mut reply = [0];
-        connection.read_exact(&mut reply).map_err(|_| Fault::Port)?;
-        if reply != [b'N'] {
-            return Err(Fault::Port);
-        }
-        let id = self.ev()?.container.clone().ok_or(Fault::Identity)?;
-        let established = self.docker(&["exec", &id, "/bin/cat", "/proc/net/tcp"])?;
-        if established
-            .lines()
-            .filter(|l| {
-                let v = l.split_whitespace().collect::<Vec<_>>();
-                v.get(1).is_some_and(|s| s.ends_with(":1538")) && v.get(3) == Some(&"01")
-            })
-            .count()
-            != 1
-        {
-            return Err(Fault::Port);
-        }
-        Ok(())
-    }
-
     pub(super) fn compose_gate(&mut self) -> Result<sql::Identity> {
         self.guard()?;
         let object = self.project_objects()?;
+        let port = self.journal.state.port;
+        if port != 0 && self.ev()?.loopback_port != Some(port) {
+            return Err(Fault::IdentityConflict);
+        }
         if object["State"]["Running"] != true {
             return Err(Fault::Startup);
         }
         let id = self.ev()?.container.clone().ok_or(Fault::Identity)?;
         // The image entrypoint also starts a temporary server. It is never PID 1.
         let raw = self.docker(&["exec", "--user", "postgres", &id, "/bin/sh", "-ec", PROOF])?;
+        if raw.trim() == "conflict" {
+            return Err(Fault::IdentityConflict);
+        }
         if raw.trim() == "waiting" {
             return Err(Fault::Readiness);
         }
@@ -612,40 +627,33 @@ impl Lease<'_> {
         })
     }
 
-    pub(super) fn compose_sql(&mut self, identity: sql::Identity) -> Result<sql::Server> {
-        let id = self.ev()?.container.clone().ok_or(Fault::Identity)?;
-        let mut results = Vec::new();
-        for host in [SOCKET_DIR, "127.0.0.1"] {
-            let proof = self.compose_gate()?;
-            if proof.started != identity.started
-                || proof.system_identifier != identity.system_identifier
-            {
-                return Err(Fault::Identity);
-            }
-            let mut args = vec!["exec"];
-            if host == SOCKET_DIR {
-                args.extend(["--user", "postgres"])
-            } else {
-                args.extend([
-                    "--env",
-                    "PGPASSFILE=/run/lab.pgpass",
-                    "--env",
-                    "PGREQUIREAUTH=scram-sha-256",
-                ])
-            }
-            let psql = format!(
-                "{}/psql",
-                self.ev()?.image_bindir.as_deref().ok_or(Fault::Identity)?
-            );
-            args.extend(["--env", "PGSSLMODE=disable", &id, &psql]);
-            let sql = sql::psql(host, 5432);
-            args.extend(sql.iter().map(String::as_str));
-            results.push(sql::verify(&self.docker(&args)?, &identity)?);
-        }
-        if results[0] != results[1] {
-            return Err(Fault::Identity);
-        }
-        Ok(results.remove(0))
+    pub(super) fn compose_client(&self, tcp: bool) -> Result<Command> {
+        let ev = self.ev()?;
+        let id = ev.container.as_deref().ok_or(Fault::Identity)?;
+        let psql = format!(
+            "{}/psql",
+            ev.image_bindir.as_deref().ok_or(Fault::Identity)?
+        );
+        let mut args = vec!["exec"];
+        let host = if tcp {
+            args.extend([
+                "-i",
+                "--env",
+                "PGPASSFILE=/run/lab.pgpass",
+                "--env",
+                "PGREQUIREAUTH=scram-sha-256",
+                "--env",
+                "PGGSSENCMODE=disable",
+            ]);
+            "/run/lab.socket"
+        } else {
+            args.extend(["--user", "postgres"]);
+            SOCKET_DIR
+        };
+        args.extend(["--env", "PGSSLMODE=disable", id, &psql]);
+        let mut cmd = self.docker_command(&args)?;
+        cmd.args(sql::psql(host, 5432));
+        Ok(cmd)
     }
 
     fn remove_object(&mut self, r: Resource) -> Result<()> {
@@ -659,6 +667,9 @@ impl Lease<'_> {
             Resource::Container => {
                 let id = ev.container.ok_or(Fault::Identity)?;
                 if obj["State"]["Running"] == true {
+                    if self.pinned() {
+                        self.gate()?;
+                    }
                     let seconds = self
                         .deadline
                         .saturating_duration_since(Instant::now())
@@ -739,7 +750,7 @@ impl Lease<'_> {
         if self.ev()?.repository_digest != format!("postgres@sha256:{}", image_sha256.hex())
             || self.daemon()? != self.ev()?.daemon
         {
-            return Err(Fault::Identity);
+            return Err(Fault::IdentityConflict);
         }
         // Reconcile allocations even when Compose failed before returning IDs.
         for r in [Resource::Network, Resource::Volume] {
@@ -752,9 +763,12 @@ impl Lease<'_> {
         for r in [Resource::Container, Resource::Network, Resource::Volume] {
             self.journal.record(Phase::Releasing)?;
             match self.remove_object(r) {
-                Ok(()) => self.report.released.push(r),
+                Ok(()) => self.report.released(r),
                 Err(e) => {
                     self.report.failed(r, e);
+                    if e == Fault::IdentityConflict || self.journal.state.conflict.is_some() {
+                        return Err(e);
+                    }
                     if r == Resource::Container {
                         self.report.failed(Resource::Network, Fault::Identity);
                         self.report.failed(Resource::Volume, Fault::Identity);
@@ -805,12 +819,13 @@ if [ "$(cat /proc/1/comm)" != postgres ] || ! grep -q '^ready' "$PGDATA/postmast
     exit 0
 fi
 cd "$PGDATA"
-test "$(pwd -P)" = /var/lib/postgresql/18/docker
-test "$(readlink /proc/1/cwd)" = "$PGDATA"
-test "$(sed -n 1p postmaster.pid)" = 1
-test "$(sed -n 2p postmaster.pid)" = "$PGDATA"
-test "$(sed -n 4p postmaster.pid)" = 5432
-test "$(sed -n 5p postmaster.pid)" = /var/run/postgresql
+conflict() { echo conflict; exit 0; }
+test "$(pwd -P)" = /var/lib/postgresql/18/docker || conflict
+test "$(readlink /proc/1/cwd)" = "$PGDATA" || conflict
+test "$(sed -n 1p postmaster.pid)" = 1 || conflict
+test "$(sed -n 2p postmaster.pid)" = "$PGDATA" || conflict
+test "$(sed -n 4p postmaster.pid)" = 5432 || conflict
+test "$(sed -n 5p postmaster.pid)" = /var/run/postgresql || conflict
 tcp=$(awk '$2=="00000000:1538" && $4=="0A" {print $10}' /proc/net/tcp)
 sock=$(awk '$8=="/var/run/postgresql/.s.PGSQL.5432" && $4=="00010000" {print $7}' /proc/net/unix)
 fds=$(for file in /proc/1/fd/*; do readlink "$file" || true; done)

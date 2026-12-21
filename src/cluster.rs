@@ -3,6 +3,7 @@ mod compose;
 mod journal;
 mod native;
 mod process;
+mod route;
 mod sql;
 
 use crate::{
@@ -35,6 +36,8 @@ pub(crate) enum Fault {
     DiskUnknown,
     Helper,
     Identity,
+    IdentityConflict,
+    Transport,
     InterruptedJournal,
     Io,
     MissingTool,
@@ -49,6 +52,7 @@ pub(crate) enum Fault {
     Slots,
     Startup,
     Untrusted,
+    UnverifiedHistory,
     WrongVersion,
 }
 impl From<io::Error> for Fault {
@@ -100,6 +104,8 @@ pub struct Report {
     released: Vec<Resource>,
     loopback_port: Option<u16>,
     original_error: Option<Fault>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    previous_failures: Vec<Failure>,
 }
 
 impl Report {
@@ -116,6 +122,11 @@ impl Report {
                 .unwrap_or(Path::new("unavailable"))
                 .display()
         )
+    }
+    fn released(&mut self, resource: Resource) {
+        if !self.released.contains(&resource) {
+            self.released.push(resource);
+        }
     }
     fn failed(&mut self, resource: Resource, cause: Fault) {
         self.failures.push(Failure { resource, cause });
@@ -167,6 +178,14 @@ fn free(path: &Path) -> Option<u64> {
     v.f_bavail.checked_mul(v.f_frsize)
 }
 
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Conflict {
+    Ownership,
+    Independent(sql::Stamp),
+    Sql(Option<sql::Stamp>),
+}
+
 struct Lease<'a> {
     input: &'a Resolved,
     cancel: &'a AtomicBool,
@@ -174,32 +193,17 @@ struct Lease<'a> {
     releasing: bool,
     journal: Journal,
     server: Option<Child>,
+    route: Option<std::os::unix::net::UnixListener>,
     docker_root: Option<PathBuf>,
     report: &'a mut Report,
 }
 
-// The only boundary for a future fixture. No serializable or printable credentials.
-// Keep the lease borrowed until the caller has finished using the endpoint.
-pub(crate) struct Verified<'a, 'b>(&'a mut Lease<'b>);
+// A verified lease never exports credentials or a port for a later reconnect.
+struct Verified<'a, 'b>(&'a mut Lease<'b>);
 
 impl Verified<'_, '_> {
-    pub(crate) fn endpoint(&mut self) -> Result<(u16, PathBuf)> {
-        self.0.guard()?;
-        let id = self.0.gate()?;
-        if !self
-            .0
-            .journal
-            .state
-            .server
-            .as_ref()
-            .is_some_and(|s| s.matches(&id))
-        {
-            return Err(Fault::Identity);
-        }
-        Ok((
-            self.0.journal.state.port,
-            self.0.journal.work.join("pgpass"),
-        ))
+    fn endpoint(self, use_session: impl FnOnce(route::Session<'_>) -> Result<()>) -> Result<()> {
+        self.0.loopback(use_session)
     }
 }
 
@@ -248,33 +252,108 @@ impl<'b> Lease<'b> {
             self.start_compose()?
         }
         self.step(Phase::Inspect)?;
-        let identity = self.gate()?;
-        let server = self.inspect(identity)?;
-        if !server.matches(&self.gate()?) {
-            return Err(Fault::Identity);
-        }
+        let server = self.inspect()?;
         self.journal.state.server = Some(server.clone());
         self.report.server = Some(server);
+        self.journal.record(Phase::Inspect)?;
+        self.loopback(|_| Ok(()))?;
         self.step(Phase::Verified)?;
         Ok(Verified(self))
     }
 
+    fn pinned(&self) -> bool {
+        self.journal.state.reference.is_some() || self.journal.state.server.is_some()
+    }
+
+    // A positive contradiction outlives the resource. No subsequent absence,
+    // successful retry or new observation can retire this run automatically.
+    fn conflict(&mut self, evidence: Conflict) -> Fault {
+        if self.journal.state.conflict.is_none() {
+            self.journal.state.conflict = Some(evidence);
+            if let Err(e) = self.journal.record(Phase::Unresolved) {
+                self.report.failed(Resource::Directory, e);
+            }
+        }
+        Fault::IdentityConflict
+    }
+
     fn gate(&mut self) -> Result<sql::Identity> {
-        if self.input.bindir.is_some() {
+        if self.journal.state.conflict.is_some() {
+            return Err(Fault::IdentityConflict);
+        }
+        let proof = if self.input.bindir.is_some() {
             self.native_gate()
         } else {
             self.compose_gate()
+        };
+        let id = match proof {
+            Err(Fault::IdentityConflict) => return Err(self.conflict(Conflict::Ownership)),
+            other => other?,
+        };
+        let state = &self.journal.state;
+        if state.reference.is_some_and(|old| old != id.stamp())
+            || state.server.as_ref().is_some_and(|old| !old.matches(&id))
+        {
+            return Err(self.conflict(Conflict::Independent(id.stamp())));
+        }
+        if id.started == 0 || id.system_identifier == 0 {
+            return Err(Fault::Identity);
+        }
+        if state.reference.is_none() {
+            self.journal.state.reference = Some(id.stamp());
+            self.journal.record(self.journal.state.phase)?;
+        }
+        Ok(id)
+    }
+
+    fn inspect(&mut self) -> Result<sql::Server> {
+        let id = self.gate()?;
+        let mut cmd = self.client(&id, false)?;
+        // Preserve a contradiction even if the helper subsequently exits
+        // unsuccessfully. A successful inspection still needs a clean exit.
+        let mut result = None;
+        let output = self.observe_helper(&mut cmd, |lease, _, bytes| {
+            if result.is_none() && bytes.contains(&b'\n') {
+                result = Some(lease.verify(bytes, &id)?);
+            }
+            Ok(())
+        })?;
+        match result {
+            Some(server) if output.lines().count() == 1 => Ok(server),
+            _ => Err(Fault::Identity),
         }
     }
-    fn inspect(&mut self, id: sql::Identity) -> Result<sql::Server> {
+
+    fn verify(&mut self, bytes: &[u8], id: &sql::Identity) -> Result<sql::Server> {
+        let server: sql::Server = serde_json::from_slice(bytes).map_err(|_| Fault::Identity)?;
+        let observed = server.stamp();
+        match sql::verify(server, id) {
+            Err(Fault::IdentityConflict) => Err(self.conflict(Conflict::Sql(observed))),
+            other => other,
+        }
+    }
+
+    fn client(&self, id: &sql::Identity, tcp: bool) -> Result<std::process::Command> {
         if self.input.bindir.is_some() {
-            self.native_sql(id)
+            self.native_client(id, tcp)
         } else {
-            self.compose_sql(id)
+            self.compose_client(tcp)
         }
     }
 
     fn release(&mut self) {
+        self.route.take();
+        if self.journal.state.conflict.is_some() && self.report.recovery {
+            let e = Fault::IdentityConflict;
+            self.report.primary(e);
+            self.report
+                .failures
+                .clone_from(&self.journal.state.failures);
+            if self.report.failures.is_empty() {
+                self.report.failed(Resource::Cluster, e);
+            }
+            return;
+        }
         if self.journal.state.phase == Phase::Released {
             self.report.cleanup = Cleanup::Released;
             self.report
@@ -309,27 +388,34 @@ impl<'b> Lease<'b> {
             self.report.failed(Resource::Directory, Fault::Identity);
             return;
         } else {
-            self.report.released.push(Resource::Child);
+            self.report.released(Resource::Child);
         }
-        if let Some(server) = self.journal.state.server.clone() {
+        if self.journal.state.conflict.is_none() && self.journal.state.server.is_some() {
             // Reserve most of shutdown for stopping and independent checks.
             let stop_deadline = self.deadline;
             self.deadline =
                 Instant::now() + stop_deadline.saturating_duration_since(Instant::now()) / 3;
-            let check = self.gate().and_then(|id| self.inspect(id));
+            let check = self.inspect();
             self.deadline = stop_deadline;
             match check {
-                Ok(actual) if actual == server => self.report.released.push(Resource::Slots),
+                Ok(_) => self.report.released(Resource::Slots),
                 Err(Fault::Startup) if self.report.recovery => (),
                 Err(e) => self.report.failed(Resource::Slots, e),
-                _ => self.report.failed(Resource::Slots, Fault::Identity),
             }
         }
-        let stopped = if self.input.bindir.is_some() {
+        let stopped = if self.journal.state.conflict.is_some() {
+            Err(Fault::IdentityConflict)
+        } else if self.input.bindir.is_some() {
             self.stop_native()
         } else {
             self.stop_compose()
         };
+        if stopped == Err(Fault::IdentityConflict) {
+            let conflict = self.conflict(Conflict::Ownership);
+            if self.report.recovery {
+                self.report.primary(conflict);
+            }
+        }
         match stopped {
             Ok(())
                 if self
@@ -340,7 +426,7 @@ impl<'b> Lease<'b> {
                     .is_some_and(|n| n.launched)
                     || self.journal.state.compose.is_some() =>
             {
-                self.report.released.push(Resource::Cluster)
+                self.report.released(Resource::Cluster)
             }
             Ok(()) => (),
             Err(e) => self.report.failed(Resource::Cluster, e),
@@ -350,7 +436,7 @@ impl<'b> Lease<'b> {
                 .step(Phase::Removing)
                 .and_then(|()| self.journal.remove_work(self.deadline));
             match removed {
-                Ok(()) => self.report.released.push(Resource::Directory),
+                Ok(()) => self.report.released(Resource::Directory),
                 Err(e) => self.report.failed(Resource::Directory, e),
             }
         } else {
@@ -380,16 +466,14 @@ impl<'b> Lease<'b> {
 /// Exercise the same acquisition and release used by a future fixture, or
 /// reconcile one interrupted run. Recovery never grants a verified connection.
 pub fn check(input: &Resolved, cancel: &AtomicBool, recover: Option<&str>) -> Report {
-    with_cluster(input, cancel, recover, |verified| {
-        verified.endpoint().map(|_| ())
-    })
+    with_cluster(input, cancel, recover, |session| session.close())
 }
 
 pub(crate) fn with_cluster(
     input: &Resolved,
     cancel: &AtomicBool,
     recover: Option<&str>,
-    use_verified: impl FnOnce(&mut Verified<'_, '_>) -> Result<()>,
+    use_verified: impl FnOnce(route::Session<'_>) -> Result<()>,
 ) -> Report {
     let exp = input.plan().experiment();
     let deadline = Instant::now() + Duration::from_secs(exp.setup_timeout_s.get().into());
@@ -421,6 +505,7 @@ pub(crate) fn with_cluster(
         released: Vec::new(),
         loopback_port: None,
         original_error: None,
+        previous_failures: vec![],
     };
     let result = (|| {
         let parent = crate::local::check_paths(input).map_err(|_| Fault::Directory)?;
@@ -433,6 +518,8 @@ pub(crate) fn with_cluster(
         let journal = Journal::open(input, &parent, recover, &mut report)?;
         report.cleanup = Cleanup::Unverified;
         report.original_error = journal.state.primary;
+        report.previous_failures.clone_from(&journal.state.failures);
+        report.released.clone_from(&journal.state.released);
         report.server.clone_from(&journal.state.server);
         report.native.clone_from(&journal.state.native);
         let mut lease = Lease {
@@ -442,14 +529,18 @@ pub(crate) fn with_cluster(
             releasing: false,
             journal,
             server: None,
+            route: None,
             docker_root: None,
             report: &mut report,
         };
         if recover.is_none() {
             if let Err(e) = lease
                 .acquire()
-                .and_then(|mut verified| use_verified(&mut verified))
+                .and_then(|verified| verified.endpoint(use_verified))
             {
+                if e == Fault::IdentityConflict {
+                    lease.conflict(Conflict::Ownership);
+                }
                 lease.report.primary(e);
                 lease.journal.state.primary = Some(e);
             }
@@ -530,6 +621,37 @@ mod tests {
             CANCEL_AT.set(None);
             assert_eq!(report.execution, Execution::Cancelled);
             assert_eq!(report.cleanup, Cleanup::Released);
+        }
+    }
+
+    #[test]
+    fn legacy_release_after_identity_failure_needs_manual_reconciliation() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = input(dir.path());
+        let cancel = AtomicBool::new(false);
+        let mut report = check(&input, &cancel, None);
+        let run = report.run_id.clone().unwrap();
+        assert_eq!(report.cleanup, Cleanup::Released);
+        let mut old = Journal::open(&input, dir.path(), Some(&run), &mut report).unwrap();
+        old.state.server = Some(
+            serde_json::from_value(serde_json::json!({
+                "system_identifier":"333","start_epoch_s":1234,"slots":0,"settings":{}
+            }))
+            .unwrap(),
+        );
+        old.state.released.push(Resource::Cluster);
+        old.state.failures.push(Failure {
+            resource: Resource::Slots,
+            cause: Fault::Identity,
+        });
+        old.record(Phase::Unresolved).unwrap();
+        old.state.failures.clear();
+        old.record(Phase::Released).unwrap();
+        drop(old);
+        for id in [Some(run.as_str()), None] {
+            let refused = check(&input, &cancel, id);
+            assert_eq!(refused.error, Some(Fault::UnverifiedHistory));
+            assert_eq!(refused.cleanup, Cleanup::Unverified);
         }
     }
 

@@ -52,7 +52,7 @@ if args[0]=='compose':
     signal('volume')
     if case in ('partial','fail-cleanup'):
         sys.exit(7)
-    mounts=[dict(Type='volume',Name=name+'-data',Destination='/var/lib/postgresql',RW=True)]+[dict(Type='bind',Source=str(pathlib.Path(f).absolute()),Destination='/run/lab.'+f,RW=False) for f in ('pass','pgpass')]
+    mounts=[dict(Type='volume',Name=name+'-data',Destination='/var/lib/postgresql',RW=True)]+[dict(Type='bind',Source=str(pathlib.Path(f).absolute()),Destination='/run/lab.'+f,RW=False) for f in ('pass','pgpass','socket')]
     if case=='wrong-mount':
         mounts[0]['Name']='unrelated'
     cfg=dict(Labels={**labels,'com.docker.compose.service':'pg'},Image=ref,Env=['PGDATA=/var/lib/postgresql/18/docker'])
@@ -63,6 +63,8 @@ if args[0]=='compose':
     sys.exit()
 kind,action=args[:2]
 obj=objects.get(kind)
+def audit(event):
+    with (root/'calls').open('a') as f: print(event,file=f)
 if action=='ls':
     if '-aq' in args: sys.exit()
     if '--no-trunc' in args:
@@ -84,12 +86,14 @@ elif action=='start':
     save()
     signal('started')
 elif action=='stop':
-    if case=='fail-stop': sys.exit(1)
+    audit('stop')
+    if case in ('fail-stop','offline-fail-stop'): sys.exit(1)
     assert kind=='container' and args[-1]=='4'*64
     objects['network']['Containers']={}
-    obj['State']=dict(Status='exited',Running=False,Pid=0)
+    obj['State']=dict(Status='exited',Running=False,Pid=0,StartedAt='today')
     save()
 elif action=='rm':
+    audit('rm '+kind)
     assert obj and args[-1]==(obj['Name'] if kind=='volume' else obj['Id'])
     if case=='fail-cleanup': sys.exit(1)
     del objects[kind]
@@ -97,12 +101,56 @@ elif action=='rm':
 elif kind=='exec':
     assert '4'*64 in args
     if any(s.endswith('/psql') for s in args):
+        audit('psql')
         assert all(a in args for a in ('-X','-w','ON_ERROR_STOP=1'))
-        assert 'BEGIN READ ONLY' in args[-1]
-        print((root/'server').read_text())
+        assert 'BEGIN READ ONLY' in args[args.index('-c')+1]
+        secret=pathlib.Path('pass').read_text().strip()
+        assert all(secret not in a for a in args)
+        host=args[args.index('-h')+1]
+        if host=='/var/run/postgresql':
+            assert args[1:3]==['--user','postgres']
+            audit('private')
+            if case=='between': (root/'system').write_text('444')
+            if case=='offline-fail-stop' and not (root/'once').exists():
+                (root/'once').touch()
+            if case=='before-stop' and (root/'calls').read_text().count('private')==2:
+                (root/'started').write_text('1235')
+            print((root/'server').read_text(),flush=True)
+        else:
+            assert host=='/run/lab.socket' and '-i' in args and args[-2:]==['-f','-']
+            assert 'PGREQUIREAUTH=scram-sha-256' in args and 'PGPASSFILE=/run/lab.pgpass' in args
+            if case=='libpq':
+                # Translate only the test mount namespace. Use the real client's
+                # argv and the production Docker exec authentication settings.
+                exe=(root/'psql').read_text()
+                env=dict(args[i+1].split('=',1) for i,a in enumerate(args) if a=='--env')
+                env['PGPASSFILE']=str(pathlib.Path('pgpass').absolute())
+                argv=args[args.index('/usr/lib/postgresql/18/bin/psql')+1:]
+                argv[argv.index('-h')+1]=str(pathlib.Path('socket').absolute())
+                os.execve(exe,[exe]+argv,env)
+            import socket
+            sock=socket.socket(socket.AF_UNIX)
+            sock.settimeout(4)
+            sock.connect('socket/.s.PGSQL.5432')
+            # Only the test peer speaks this marker protocol. N alone never
+            # carries an authenticated response or an identity.
+            sock.sendall(bytes([0,0,0,8,4,210,22,47]))
+            if sock.recv(1)!=b'N': sys.exit(1)
+            sock.sendall(b'test-client')
+            line=sock.makefile().readline()
+            if not line.startswith('verified '): sys.exit(1)
+            audit('host')
+            print(line[9:].strip(),flush=True)
+            if sys.stdin.read()=='\\q\n': audit('handoff')
     elif args[-1]=='/proc/net/tcp': print(' 0: 00000000:1538 88888888:0000 01')
     elif case=='wait': print('waiting')
-    else: print((root/'system').read_text()+'\n1234\n1234567\n/usr/lib/postgresql/18/bin')
+    elif case=='offline-fail-stop' and (root/'once').exists() and not (root/'skipped').exists():
+        (root/'skipped').touch()
+        sys.exit(1)
+    elif case=='unproven': sys.exit(1)
+    else:
+        started=(root/'started').read_text() if (root/'started').exists() else '1234'
+        print((root/'system').read_text()+'\n'+started+'\n1234567\n/usr/lib/postgresql/18/bin')
 else:
     raise Exception(args[0])
 "#;

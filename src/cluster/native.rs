@@ -230,7 +230,7 @@ impl Lease<'_> {
             if crate::local::read_text(&data.join("postmaster.pid"))
                 .is_ok_and(|s| s.lines().nth(7).is_some_and(|s| s.trim() == "ready"))
             {
-                self.native_gate()?;
+                self.gate()?;
                 let e = self.native_mut()?;
                 e.inherited_cpu_list = fs::read_to_string(format!("/proc/{pid}/status"))
                     .ok()
@@ -254,7 +254,13 @@ impl Lease<'_> {
         let p = e.postmaster.as_ref().ok_or(Fault::Identity)?;
         let proc = PathBuf::from(format!("/proc/{}", p.pid));
         let data = self.journal.work.join("data");
-        if !p.alive()? {
+        if !p.alive().map_err(|e| {
+            if e == Fault::Identity {
+                Fault::IdentityConflict
+            } else {
+                e
+            }
+        })? {
             return Err(Fault::Startup);
         }
         if FileId::from(&proc.join("exe").metadata()?)
@@ -264,11 +270,11 @@ impl Lease<'_> {
                 .any(|s| s == format!("ETL_PG_OWNER={}", self.journal.state.token).as_bytes())
             || Some(control(&data)?) != e.control_id
         {
-            return Err(Fault::Identity);
+            return Err(Fault::IdentityConflict);
         }
         let cwd = fs::read_link(proc.join("cwd"))?;
         if cwd != data && cwd != self.journal.work {
-            return Err(Fault::Identity);
+            return Err(Fault::IdentityConflict);
         }
         Ok(p)
     }
@@ -282,26 +288,27 @@ impl Lease<'_> {
         let pidfile = data.join("postmaster.pid");
         let meta = pidfile.symlink_metadata()?;
         if !meta.is_file() || meta.uid() != uid() || meta.nlink() != 1 {
-            return Err(Fault::Identity);
+            return Err(Fault::IdentityConflict);
         }
         let file = crate::local::read_text(&pidfile)?;
         let lines = file.lines().collect::<Vec<_>>();
-        if lines.len() < 8
-            || lines[0] != pid.to_string()
+        if lines.len() < 8 || lines[7].trim() != "ready" {
+            return Err(Fault::Identity);
+        }
+        if lines[0] != pid.to_string()
             || Path::new(lines[1]) != data
             || lines[3] != port.to_string()
             || Path::new(lines[4]) != socket
             || lines[5] != "127.0.0.1"
-            || lines[7].trim() != "ready"
             || fs::read_link(format!("/proc/{pid}/cwd"))? != data
         {
-            return Err(Fault::Identity);
+            return Err(Fault::IdentityConflict);
         }
         let socket_path = socket.join(format!(".s.PGSQL.{port}"));
         let (tcp, unix) = listeners(pid, port, &socket_path)?;
         let socket_meta = socket_path.symlink_metadata()?;
         if socket_meta.uid() != uid() {
-            return Err(Fault::Identity);
+            return Err(Fault::IdentityConflict);
         }
         let e = self.native_mut()?;
         if *e.pid_file.get_or_insert(FileId::from(&meta)) != FileId::from(&meta)
@@ -310,7 +317,7 @@ impl Lease<'_> {
             || *e.listener_inode.get_or_insert(tcp) != tcp
             || *e.socket_inode.get_or_insert(unix) != unix
         {
-            return Err(Fault::Identity);
+            return Err(Fault::IdentityConflict);
         }
         Ok(sql::Identity {
             data,
@@ -322,25 +329,22 @@ impl Lease<'_> {
         })
     }
 
-    pub(super) fn native_sql(&mut self, id: sql::Identity) -> Result<sql::Server> {
-        let mut checked = None;
-        for host in [id.socket.to_str().ok_or(Fault::Identity)?, "127.0.0.1"] {
-            self.native_gate()?;
-            let mut cmd = self.pg("psql")?;
-            cmd.env("PGPASSFILE", self.journal.work.join("pgpass"))
-                .env("PGSSLMODE", "disable")
-                .env("PGREQUIREAUTH", "scram-sha-256")
-                .args(sql::psql(host, id.port));
-            let result = sql::verify(&self.helper(&mut cmd)?, &id)?;
-            if checked.as_ref().is_some_and(|v| v != &result) {
-                return Err(Fault::Identity);
-            }
-            checked = Some(result);
-        }
-        checked.ok_or(Fault::Identity)
+    pub(super) fn native_client(&self, id: &sql::Identity, tcp: bool) -> Result<Command> {
+        let host = if tcp {
+            "127.0.0.1"
+        } else {
+            id.socket.to_str().ok_or(Fault::Identity)?
+        };
+        let mut cmd = self.pg("psql")?;
+        cmd.env("PGPASSFILE", self.journal.work.join("pgpass"))
+            .env("PGSSLMODE", "disable")
+            .env("PGGSSENCMODE", "disable")
+            .env("PGREQUIREAUTH", "scram-sha-256")
+            .args(sql::psql(host, id.port));
+        Ok(cmd)
     }
 
-    fn signal(&self, signal: Signal) -> Result<()> {
+    fn signal(&mut self, signal: Signal) -> Result<()> {
         self.journal.validate()?;
         let pid = self.postmaster()?.pid;
         let fd = pidfd_open(
@@ -348,7 +352,11 @@ impl Lease<'_> {
             PidfdFlags::empty(),
         )
         .map_err(|_| Fault::Identity)?;
-        self.postmaster()?;
+        if self.pinned() {
+            self.gate()?;
+        } else {
+            self.postmaster()?;
+        }
         pidfd_send_signal(fd, signal).map_err(|_| Fault::Identity)
     }
 
@@ -386,7 +394,7 @@ impl Lease<'_> {
             return Err(Fault::Identity);
         }
         self.native_mut()?.postmaster = Some(process);
-        self.native_gate()?;
+        self.gate()?;
         self.journal.record(Phase::Releasing)
     }
 
@@ -407,7 +415,7 @@ impl Lease<'_> {
                 }
                 self.guard()?;
                 if let Err(e) = self.signal(signal)
-                    && self.running()?
+                    && (e == Fault::IdentityConflict || self.running()?)
                 {
                     return Err(e);
                 }
@@ -425,11 +433,11 @@ impl Lease<'_> {
             }
             let data = self.journal.work.join("data");
             let socket = self.journal.work.join("socket");
-            if !absent(&data.join("postmaster.pid"))?
-                || fs::read_dir(socket)?.next().is_some()
-                || Some(control(&data)?) != self.native()?.control_id
-            {
+            if !absent(&data.join("postmaster.pid"))? || fs::read_dir(socket)?.next().is_some() {
                 return Err(Fault::Identity);
+            }
+            if Some(control(&data)?) != self.native()?.control_id {
+                return Err(Fault::IdentityConflict);
             }
             if let Some(inode) = self.native()?.listener_inode
                 && fs::read_to_string("/proc/net/tcp")?
