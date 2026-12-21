@@ -1,6 +1,6 @@
 # 10 · Proposed Lab architecture
 
-[Audit index](00-executive-summary.md) · PROPOSED. This is a design for a local Linux CLI specialized for Supabase ETL. Phase 1A implements the contracts, plan inspection and read-only preflight. The execution lifecycle below remains proposed. [Inputs and evidence](09-feasibility-experiments.md) establish which pieces can be reused.
+[Audit index](00-executive-summary.md) · PROPOSED. This is a design for a local Linux CLI specialized for Supabase ETL. Phase 1A implements the contracts, plan inspection and read-only preflight. Phase 1B adds offline build preparation. Provisioning, benchmark execution and runtime qualification below remain proposed. [Inputs and evidence](09-feasibility-experiments.md) establish which pieces can be reused.
 
 ## Main decision
 
@@ -76,7 +76,7 @@ docs/              audit, runbook, schema and limits
 
 ## Inputs and comparison identity
 
-Run from the Lab root with Rust 1.95 or newer on Linux. Both commands inspect one plan without creating its output directory.
+Run from the Lab root with Rust 1.95 or newer on Linux. The plan and doctor commands inspect one plan without creating its output directory.
 
 ```bash
 cargo run --locked -- plan plans/smoke.toml
@@ -103,6 +103,42 @@ The proposed `run PLAN` will resolve local commits to full SHAs, disallow arbitr
 
 - Record independent hashes for build identity (commit, tree, lock, features, patches, compiler, flags, allocator, binary), workload (generator, source schema and values, settings), treatment (stock, export or diagnostics, probe set, filters and sampling settings), backend and effective resources, execution host and analysis recipe. A/B allows the declared revision and resulting changes in binary identity. Surface dependency drift and forbid a causal single-change claim when builds differ beyond that change. A/A requires exact binary equality. Reject mixed backends or treatments in revision comparisons. Record nuisance IDs such as random ports separately.
 - Compatibility evidence per revision includes metadata, actual build, CLI signature, report fixtures, recognized units, terminal predicate, supported metric set and smoke results. For example, CLI `ducklake` becomes JSON `duck_lake` in [09](09-feasibility-experiments.md). Keep this mapping explicit. Reject semantic uncertainty. Optional missing fields retain a reason. Missing required fields fail the trial. A patch must satisfy [07](07-instrumentation.md) before being enabled.
+
+## Offline build preparation · implemented
+
+Run from the Lab root with trusted local code. Cargo build scripts and the resulting binary's help parser execute as the invoking user. The private directory isolates build inputs and outputs. Use a separate security sandbox for untrusted code.
+
+```bash
+cargo run --locked -- build plans/smoke.toml
+cargo run --locked -- build plans/reference.toml --json
+cargo run --locked -- build plans/reference.toml --mode diagnostic --build-timeout-s 7200 --json
+```
+
+The same overrides and schema 1 plan digest apply. The command resolves both requested refs before preparing either build. A plan with a candidate produces two role records. JSON contains `build` and `overrides` or a sanitized `error`. Exit 3 indicates preparation failed, including unsupported revisions and interrupted builds. No PostgreSQL or Docker checks run. The two-hour default deadline covers the entire request, including lock contention. It is independent of trial deadlines.
+
+- **Source.** Use a local SHA-1 checkout with a real `.git` directory. HEAD, local Git refs, tags and unambiguous object names must resolve to commits. Only pinned IDs drive subsequent exports. The Lab verifies a Git tar archive against the complete recursive blob and mode listing. Missing or transformed files, gitlinks, links beyond a regular sibling, and layouts requiring additional VCS metadata are unsupported. The archive limit is 512 MiB. Git optional locks, replacement objects and network transports are disabled.
+- **Tools.** Provide installed Rust and Cargo 1.95.0 directly on PATH or under rustup, system Git, tar, cp, C and C++ compilers, ld, ar and make. No proxy installs. The supported workspace uses resolver 3, edition 2024, the expected driver, jemalloc, thin LTO, opt-level 3 and 16 codegen units. Unsupported committed Cargo configuration and ancestor Cargo config files fail closed. Only workspace aliases are permitted. Prepopulate the locked dependencies in a trusted local Cargo home. Each new compile copies registry indexes, packed crates and Git object databases to a private Cargo home. Allow space for both the copy and a fresh release target. Missing dependencies fail offline.
+- **Recipe.** From the private workspace root, the Lab runs `cargo metadata --locked --offline --no-deps --format-version 1` and the command below with a cleared environment, explicit compiler, three jobs, native host target, private home, Cargo home, extension path, temporary and target directories. It remaps the private root to `/etl-lab` in Rust compilation. Native build scripts and linkers can still embed paths or other host details. Equal inputs alone cannot establish equal executable bytes.
+
+```bash
+cargo build --locked --release -p etl-benchmarks --features ducklake --bin table_copy --offline --message-format=json
+```
+
+The Lab checks Cargo's successful final message, package ID, target, profile, effective feature and dependency evidence and the emitted executable. Only `--help` and `help run` are invoked. The stock executable serves both sinks. The DuckDB crate pin `=1.20001.0` corresponds to engine 2.0.1. The current report inspects configured extension files separately on every request. Audit digest comparisons for Linux amd64 are historical observations. Authenticity, loadability, report semantics, COPY, correctness and probe qualification remain unverified.
+
+**Storage and verification.** The private `.etl-performance-builds` directory lives under the nearest existing parent of `output_root`. Reported paths are relative to that parent. Keep this location disjoint from inputs and leave the experiment output fresh. Local publishers lock the cache directory. Each build uses an exclusive staging directory. A verified directory is published by a non-replacing rename. Raw stdout and stderr go to separate bounded temporary files. Retained Cargo logs contain sizes, status, artifact counts and selected numeric diagnostics. Interrupts terminate the owned process group. Stale staging directories never qualify for reuse.
+
+The version 1 `<input_sha256>/manifest.json` uses compact UTF-8 JSON, struct order, sorted maps and sets. The three SHA-256 domains are independent.
+
+| Digest | Serialized input |
+|---|---|
+| `input_sha256` | `record.inputs` including commit, tree, exported inventory digest, source blobs, configuration and lock digests, compiler and native identities, recipe, locked packages, patches and treatment. Role, requested ref, sink and runtime file availability are outside lookup. |
+| `artifact_sha256` | `record.artifact` including input digest, relative binary name, length, executable digest and compiled units with features and indices into the locked packages. |
+| `manifest_sha256` | `record` including the original build request, fixed measurement settings, extension snapshot, compatibility evidence and the two preceding domains. The enclosing digest field is excluded. |
+
+A hit requires fresh source and toolchain evidence, canonical manifest bytes, all three digest checks, compatible compilation and treatment evidence, the diagnostic patch when applicable and a matching executable. Corruption blocks reuse. These local integrity checks assume a trusted cache owner. A/A requires matching executable hashes. Keep each request's JSON to retain the current role, ref fingerprint, extension observations and plan linkage.
+
+**Diagnostics.** The [temporary patch](../../src/build/diagnostic.patch) targets the [audited source boundaries](../../src/etl.rs). Exact Git blobs, `git apply --check` and an inventory of expected postimages protect a second disposable export. The adapter uses task-local batch counters and `etl_lab` tracing for stream polls, pending time, decoding, accumulation, flush reason, dispatch, completion, immediate DuckLake preparation, representation, staging, insert, commit and finalization. A single-table sync observer pre-registers before start and waits up to 30 seconds after copy. This changes the diagnostic lifetime. Trace activation, loss checks, complete retry and queue correlation, overhead and runtime behavior require later trials. Unknown boundaries block the diagnostic build. The audited patch has been applied to a private export. Full upstream release compilation with the pinned compiler still awaits a suitably provisioned host.
 
 ## Lifecycle, ownership and errors
 

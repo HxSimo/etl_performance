@@ -3,6 +3,7 @@ use clap::{
     error::{ContextKind, ErrorKind as ClapError},
 };
 use etl_performance::{
+    build,
     config::{ErrorKind, Issue, Overrides, Resolved},
     doctor,
     environment::Environment,
@@ -15,6 +16,8 @@ use std::{
     io::{self, Write},
     path::PathBuf,
     process::ExitCode,
+    sync::{Arc, atomic::AtomicBool},
+    time::Duration,
 };
 
 #[derive(Parser)]
@@ -22,7 +25,7 @@ use std::{
     version,
     about,
     bin_name = "etl-performance",
-    after_help = "No experiment is executed. Exit 0 for success, 1 for I/O errors, 2 for invalid input, 3 for missing or unverified required prerequisites."
+    after_help = "No experiment is executed. Exit 0 for success, 1 for I/O errors, 2 for invalid input, 3 for failed prerequisite checks or build preparation."
 )]
 struct Cli {
     /// Emit one JSON document, including on input errors.
@@ -38,6 +41,14 @@ enum Action {
     Plan(Input),
     /// Inspect local prerequisites offline without starting services.
     Doctor(Input),
+    /// Build trusted committed ETL source offline. Executes Cargo build scripts and CLI help.
+    Build {
+        #[command(flatten)]
+        input: Input,
+        /// Total preparation deadline, independent of trial deadlines.
+        #[arg(long, default_value = "7200")]
+        build_timeout_s: std::num::NonZeroU32,
+    },
 }
 
 #[derive(clap::Args)]
@@ -141,10 +152,97 @@ fn write_output(
     }
 }
 
+fn human_build(report: &build::Report<'_>) -> String {
+    let mut lines = Vec::new();
+    for b in &report.builds {
+        let status = if b.reused { "reused" } else { "built" };
+        lines.push(format!(
+            "{:?} {} · {:?} · Rust {} · locked release + ducklake · {status}",
+            b.request.role, b.commit, b.mode, b.rust
+        ));
+        lines.push(format!("Executable SHA-256  {}", b.executable_sha256.hex()));
+        lines.push(format!("Manifest SHA-256    {}", b.manifest_sha256.hex()));
+        lines.push(b.manifest.clone());
+        if let Some(log) = &b.build_log {
+            lines.push(log.clone());
+        }
+    }
+    lines.push("Compilation and CLI help verified. PostgreSQL, DuckLake loading, COPY, correctness and probe qualification remain unverified.".into());
+    lines.join("\n")
+}
+
+fn prepare(input: Input, json: bool, timeout: Duration) -> Result<u8, Issue> {
+    let resolved = local::load(&input.path, input.overrides)?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    for signal in [
+        signal_hook::consts::SIGINT,
+        signal_hook::consts::SIGTERM,
+        signal_hook::consts::SIGHUP,
+    ] {
+        signal_hook::flag::register(signal, Arc::clone(&cancel)).map_err(|_| {
+            Issue::new(
+                ErrorKind::Io,
+                "build",
+                "Cannot install cancellation handler.",
+            )
+        })?;
+    }
+    let io_error = |_| Issue::new(ErrorKind::Io, "stdout", "Cannot write the build report.");
+    match build::prepare(&resolved, &cancel, timeout) {
+        Ok(report) => {
+            #[derive(Serialize)]
+            struct Output<'a> {
+                build: &'a build::Report<'a>,
+                overrides: &'a [&'static str],
+            }
+            let output = Output {
+                build: &report,
+                overrides: resolved.overrides(),
+            };
+            write_output(json, output, || human_build(&report)).map_err(io_error)?;
+            Ok(0)
+        }
+        Err(error) => {
+            if json {
+                write_output(true, serde_json::json!({"error":&error}), String::new)
+                    .map_err(io_error)?;
+            } else {
+                let role = error.role.map(|r| format!("{r:?} ")).unwrap_or_default();
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "Build failed — {role}{:?} — {}",
+                    error.kind,
+                    error.message
+                );
+                if let Some(code) = error.exit_code {
+                    let _ = writeln!(io::stderr().lock(), "Subprocess exit code {code}.");
+                }
+                if let Some(log) = &error.build_log {
+                    let _ = writeln!(io::stderr().lock(), "Build log  {log}");
+                }
+                if error.cleanup_failed {
+                    let _ = writeln!(io::stderr().lock(), "Owned resource cleanup also failed.");
+                }
+            }
+            Ok(if error.kind == build::Kind::Io { 1 } else { 3 })
+        }
+    }
+}
+
 fn execute(cli: Cli) -> Result<u8, Issue> {
     let (input, inspect) = match cli.command {
         Action::Plan(i) => (i, false),
         Action::Doctor(i) => (i, true),
+        Action::Build {
+            input,
+            build_timeout_s,
+        } => {
+            return prepare(
+                input,
+                cli.json,
+                Duration::from_secs(u64::from(build_timeout_s.get())),
+            );
+        }
     };
     let resolved = local::load(&input.path, input.overrides)?;
     let io_error = |_| Issue::new(ErrorKind::Io, "stdout", "Cannot write the report.");

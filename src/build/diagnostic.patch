@@ -1,0 +1,351 @@
+diff --git a/crates/etl/src/lib.rs b/crates/etl/src/lib.rs
+--- a/crates/etl/src/lib.rs
++++ b/crates/etl/src/lib.rs
+@@ -127,3 +127,24 @@
+ #[doc(hidden)]
+ #[cfg(any(test, feature = "test-utils"))]
+ pub mod test_utils;
++
++// One accumulator per partition future, including across Tokio migrations.
++#[derive(Default, Debug)]
++pub(crate) struct LabBatch {
++    pub polls: u64,
++    pub received_bytes: usize,
++    pub poll_time: std::time::Duration,
++    pub pending_since: Option<std::time::Instant>,
++    pub pending_time: std::time::Duration,
++    pub decode: std::time::Duration,
++    pub accumulation: std::time::Duration,
++    pub flush: &'static str,
++}
++
++tokio::task_local! {
++    pub(crate) static LAB: std::cell::RefCell<LabBatch>;
++}
++
++pub(crate) fn lab_update(f: impl FnOnce(&mut LabBatch)) {
++    let _ = LAB.try_with(|v| f(&mut v.borrow_mut()));
++}
+diff --git a/crates/etl/src/postgres/stream/table_copy.rs b/crates/etl/src/postgres/stream/table_copy.rs
+--- a/crates/etl/src/postgres/stream/table_copy.rs
++++ b/crates/etl/src/postgres/stream/table_copy.rs
+@@ -81,7 +81,20 @@
+     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+         let this = self.project();
+
+-        match this.stream.poll_next(cx) {
++        let start = std::time::Instant::now();
++        let item = this.stream.poll_next(cx);
++        let end = std::time::Instant::now();
++        crate::lab_update(|b| {
++            b.polls += 1;
++            b.poll_time += end.duration_since(start);
++            if let Some(t) = b.pending_since.take() {
++                b.pending_time += start.duration_since(t);
++            }
++            if item.is_pending() {
++                b.pending_since = Some(end);
++            }
++        });
++        match item {
+             Poll::Pending => Poll::Pending,
+             // Row copy received.
+             Poll::Ready(Some(Ok(row))) => {
+@@ -90,11 +103,18 @@
+                 // Conversion step: transform raw bytes into structured
+                 // TableRow. This is where most errors occur due to data format
+                 // or type issues.
+-                match parse_table_row_from_postgres_copy_bytes(
++                let start = std::time::Instant::now();
++                let parsed = parse_table_row_from_postgres_copy_bytes(
+                     &row,
+                     this.column_schemas.as_slice(),
+                     this.field_buffer,
+-                ) {
++                );
++                let elapsed = start.elapsed();
++                crate::lab_update(|b| {
++                    b.received_bytes += row.len();
++                    b.decode += elapsed;
++                });
++                match parsed {
+                     Ok(row) => Poll::Ready(Some(Ok(TableCopyRow { row, metadata }))),
+                     Err(err) => Poll::Ready(Some(Err(err))),
+                 }
+diff --git a/crates/etl/src/runtime/concurrency/stream.rs b/crates/etl/src/runtime/concurrency/stream.rs
+--- a/crates/etl/src/runtime/concurrency/stream.rs
++++ b/crates/etl/src/runtime/concurrency/stream.rs
+@@ -234,6 +234,7 @@
+                 );
+                 this.deadline.set(None);
+
++                crate::lab_update(|b| b.flush = "pressure");
+                 let batch = take_batch(this.items, this.batch_size_hint_bytes);
+
+                 return Poll::Ready(Some(Ok(batch)));
+@@ -245,6 +246,7 @@
+         loop {
+             match this.stream.as_mut().poll_next(cx) {
+                 Poll::Ready(Some(Ok(item))) => {
++                    let lab_start = std::time::Instant::now();
+                     // Start the fill timer only when a batch becomes non-empty.
+                     // Otherwise, an idle stream could expire the timer before
+                     // the first item arrives and flush that item immediately.
+@@ -259,6 +261,8 @@
+                     *this.batch_size_hint_bytes =
+                         this.batch_size_hint_bytes.saturating_add(item_size_hint_bytes);
+                     this.items.push(item);
++                    let elapsed = lab_start.elapsed();
++                    crate::lab_update(|b| b.accumulation += elapsed);
+
+                     // If backpressure activated while the source was ready,
+                     // flush the accumulated data before pausing source intake.
+@@ -268,6 +272,7 @@
+                         *this.paused_for_memory = true;
+                         this.deadline.set(None);
+
++                        crate::lab_update(|b| b.flush = "pressure");
+                         let batch = take_batch(this.items, this.batch_size_hint_bytes);
+
+                         return Poll::Ready(Some(Ok(batch)));
+@@ -283,6 +288,7 @@
+                     {
+                         this.deadline.set(None);
+
++                        crate::lab_update(|b| b.flush = "target");
+                         let batch = take_batch(this.items, this.batch_size_hint_bytes);
+
+                         return Poll::Ready(Some(Ok(batch)));
+@@ -305,6 +311,7 @@
+                     let last = if this.items.is_empty() {
+                         None
+                     } else {
++                        crate::lab_update(|b| b.flush = "eof");
+                         let batch = take_batch(this.items, this.batch_size_hint_bytes);
+
+                         Some(Ok(batch))
+@@ -326,6 +333,7 @@
+             ready!(deadline.poll(cx));
+             this.deadline.set(None);
+
++            crate::lab_update(|b| b.flush = "deadline");
+             let batch = take_batch(this.items, this.batch_size_hint_bytes);
+
+             return Poll::Ready(Some(Ok(batch)));
+diff --git a/crates/etl/src/replication/table_sync/copy.rs b/crates/etl/src/replication/table_sync/copy.rs
+--- a/crates/etl/src/replication/table_sync/copy.rs
++++ b/crates/etl/src/replication/table_sync/copy.rs
+@@ -120,7 +120,7 @@
+ #[derive(Debug)]
+ pub(super) struct TableCopyAttempt {
+     /// The table-copy execution shared by every generated batch ID.
+-    attempt_id: TableCopyAttemptId,
++    pub(super) attempt_id: TableCopyAttemptId,
+     /// The next attempt-local sequence to allocate.
+     next_sequence: AtomicU64,
+     /// Closes submissions before the destination discards the failed copy.
+@@ -507,7 +507,10 @@
+         let Some(copy_partition) = copy_partition else {
+             // The queue is fully populated before workers start; an empty queue
+             // means all CTID work has been claimed.
++            let lab_start = Instant::now();
+             child_replication_transaction.commit().await?;
++            tracing::info!(target: "etl_lab", attempt = %copy_attempt.attempt_id,
++                elapsed = ?lab_start.elapsed(), "child_commit");
+
+             return Ok(total_progress);
+         };
+@@ -585,7 +588,7 @@
+     );
+     pin!(table_copy_stream);
+
+-    let progress = table_copy_rows_from_stream(
++    let read = table_copy_rows_from_stream(
+         activity_handle,
+         table_copy_stream.as_mut(),
+         connection_updates_rx,
+@@ -593,8 +596,8 @@
+         copy_attempt,
+         destination,
+         emit_egress_metrics,
+-    )
+-    .await?;
++    );
++    let progress = crate::LAB.scope(Default::default(), read).await?;
+
+     let total_duration_secs = start_time.elapsed().as_secs_f64();
+     counter!(ETL_TABLE_COPY_PARTITIONS_TOTAL).increment(1);
+@@ -692,6 +695,12 @@
+                 let dispatched_at = Instant::now();
+                 let (flush_result, pending_flush_result) = WriteTableRowsResult::new(());
+                 let batch_id = copy_attempt.next_batch_id()?;
++                crate::lab_update(|b| {
++                    tracing::info!(target: "etl_lab", batch = %batch_id, row_count,
++                        batch_work = ?b, "dispatch");
++                    let pending = b.pending_since;
++                    *b = crate::LabBatch { pending_since: pending, ..Default::default() };
++                });
+
+                 // Inline writes are fine here: each partition has its own task
+                 // and awaits both the method and its result before reading
+@@ -705,6 +714,7 @@
+                         return Ok(progress);
+                     }
+
++                    let lab_write = Instant::now();
+                     destination
+                         .write_table_rows(
+                             &replicated_table_schema,
+@@ -713,11 +723,16 @@
+                             flush_result,
+                         )
+                         .await?;
++                    tracing::info!(target: "etl_lab", batch = %batch_id,
++                        elapsed = ?lab_write.elapsed(), "write_call");
+                 }
+                 let completed_flush_result = pending_flush_result.await;
+                 let (_, completed_at, result) =
+                     completed_flush_result.into_parts_with_completion();
+                 let write_status = result?;
++                tracing::info!(target: "etl_lab", batch = %batch_id, status = write_status.as_str(),
++                    sender = ?completed_at.saturating_duration_since(dispatched_at),
++                    resumed = ?dispatched_at.elapsed(), "completed");
+
+                 // Observe completed destination writes, including accepted
+                 // batches whose durability is confirmed by the final barrier.
+diff --git a/crates/etl/src/replication/table_sync/mod.rs b/crates/etl/src/replication/table_sync/mod.rs
+--- a/crates/etl/src/replication/table_sync/mod.rs
++++ b/crates/etl/src/replication/table_sync/mod.rs
+@@ -319,11 +319,15 @@
+
+                 // Postgres cannot start replication inside the copy
+                 // transaction.
++                let lab_start = std::time::Instant::now();
+                 replication_transaction.commit().await?;
++                tracing::info!(target: "etl_lab", attempt = %copy_attempt.attempt_id,
++                    elapsed = ?lab_start.elapsed(), "parent_commit");
+
+                 // An empty write creates empty tables and confirms durability
+                 // for any previously accepted batches.
+                 if total_table_copy_rows == 0 || table_copy_barrier_required {
++                    let lab_finish = std::time::Instant::now();
+                     let (flush_result, pending_flush_result) = WriteTableRowsResult::new(());
+                     // The copy is still incomplete, so both the method call and
+                     // its result wait can be interrupted. Restart drops the
+@@ -353,6 +357,8 @@
+                             "Table copy durability barrier did not confirm durability"
+                         ),
+                     }
++                    tracing::info!(target: "etl_lab", attempt = %copy_attempt.attempt_id,
++                        elapsed = ?lab_finish.elapsed(), "durable_finish");
+                 }
+
+                 Ok(Some((total_table_copy_rows, total_table_copy_duration_secs)))
+diff --git a/crates/etl-destinations/src/ducklake/core.rs b/crates/etl-destinations/src/ducklake/core.rs
+--- a/crates/etl-destinations/src/ducklake/core.rs
++++ b/crates/etl-destinations/src/ducklake/core.rs
+@@ -2630,8 +2630,11 @@
+         batch_id: Option<TableCopyBatchId>,
+         table_rows: Vec<TableRow>,
+     ) -> EtlResult<()> {
++        let lab_table = std::time::Instant::now();
+         let table_name = self.prepare_table_for_writes(replicated_table_schema).await?;
+         let copy_complete = table_rows.is_empty();
++        tracing::info!(target: "etl_lab", batch = ?batch_id, copy_complete,
++            elapsed = ?lab_table.elapsed(), "table_preparation");
+
+         // Copy batches for the same table must still serialize so concurrent
+         // callers do not race each other inside DuckDB.
+diff --git a/crates/etl-destinations/src/ducklake/batches.rs b/crates/etl-destinations/src/ducklake/batches.rs
+--- a/crates/etl-destinations/src/ducklake/batches.rs
++++ b/crates/etl-destinations/src/ducklake/batches.rs
+@@ -1131,7 +1131,11 @@
+ ) -> EtlResult<PreparedDuckLakeCopyBatch> {
+     let estimated_bytes =
+         table_rows.iter().map(SizeHint::size_hint).fold(0usize, usize::saturating_add);
++    let lab_start = Instant::now();
+     let (rows, columns) = prepare_copy_rows(replicated_table_schema, table_rows)?;
++    let elapsed = lab_start.elapsed();
++    tracing::info!(target: "etl_lab", batch = %batch_id, representation = prepared_rows_kind(&rows),
++        elapsed = ?elapsed, "encode");
+
+     Ok(PreparedDuckLakeCopyBatch {
+         batch: PreparedDuckLakeTableBatch {
+@@ -2085,10 +2089,17 @@
+         &mut self,
+         conn: &duckdb::Connection,
+         prepared_rows: &PreparedRows,
++        lab_id: &str,
+     ) -> EtlResult<()> {
+         self.prepare(conn)?;
++        let lab_load = Instant::now();
+         self.load_rows(conn, prepared_rows)?;
+-        self.insert_staged_rows(conn)
++        let load = lab_load.elapsed();
++        let lab_insert = Instant::now();
++        let result = self.insert_staged_rows(conn);
++        tracing::info!(target: "etl_lab", batch = lab_id,
++            load = ?load, insert = ?lab_insert.elapsed(), "stage_and_insert");
++        result
+     }
+
+     /// Drops the temp staging table after the batch finishes.
+@@ -2582,6 +2593,8 @@
+                 classified_error(ErrorKind::DestinationQueryFailed, "DuckLake COMMIT failed", error)
+             })?;
+             phases.commit = commit_started.elapsed();
++            tracing::info!(target: "etl_lab", batch = %batch.batch_id, kind = batch.batch_kind.as_str(),
++                elapsed = ?phases.commit, operation = operation_context.operation_id(), "commit");
+             reusable_staging_table.cleanup(conn);
+             histogram!(
+                 ETL_DUCKLAKE_BATCH_COMMIT_DURATION_SECONDS,
+@@ -2677,7 +2690,7 @@
+                 PREPARED_ROWS_KIND_LABEL => prepared_rows_kind(prepared_rows),
+             )
+             .record(prepared_rows_count(prepared_rows) as f64);
+-            apply_upsert_mutation(conn, prepared_rows, reusable_staging_table)
++            apply_upsert_mutation(conn, prepared_rows, reusable_staging_table, &batch.batch_id)
+         }
+         PreparedTableMutation::Delete { predicates, row_match, origin } => {
+             histogram!(
+@@ -2712,6 +2725,7 @@
+     conn: &duckdb::Connection,
+     prepared_rows: &PreparedRows,
+     reusable_staging_table: &mut ReusableStagingTable,
++    lab_id: &str,
+ ) -> EtlResult<()> {
+     let row_count = prepared_rows_count(prepared_rows);
+
+@@ -2719,7 +2733,7 @@
+         return Ok(());
+     }
+
+-    reusable_staging_table.stage_and_insert(conn, prepared_rows)
++    reusable_staging_table.stage_and_insert(conn, prepared_rows, lab_id)
+ }
+
+ /// Applies one delete batch inside an open DuckLake transaction.
+diff --git a/crates/etl-benchmarks/src/table_copy.rs b/crates/etl-benchmarks/src/table_copy.rs
+--- a/crates/etl-benchmarks/src/table_copy.rs
++++ b/crates/etl-benchmarks/src/table_copy.rs
+@@ -207,6 +207,7 @@
+         let table_copy_notifications =
+             register_table_copy_notifications(&store, &args.table_ids).await;
+
++        let complete = store.notify_on_table_sync_complete(TableId::new(args.table_ids[0])).await;
+         let mut pipeline = Pipeline::new(config, store, destination.clone());
+
+         let cpu_started = process_cpu_time();
+@@ -231,6 +232,12 @@
+         let copy_wait_duration = copy_started.elapsed();
+         let copy_cpu = process_cpu_time_since(cpu_started);
+
++        if copy_result.is_ok() {
++            let since = Instant::now();
++            let done = tokio::time::timeout(Duration::from_secs(30),
++                complete.inner().notified()).await.is_ok();
++            tracing::info!(target: "etl_lab", done, elapsed = ?since.elapsed(), "sync_complete");
++        }
+         let shutdown_started = Instant::now();
+         let shutdown_result =
+             pipeline.shutdown_and_wait().await.context("Failed to shut down pipeline");
