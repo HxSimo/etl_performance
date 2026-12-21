@@ -2,7 +2,7 @@
 //! Only private, locked .etl-pg directories can authorize journal access.
 use super::*;
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Binding {
     ancestors: Digest256,
@@ -73,7 +73,8 @@ pub(super) struct Scope {
     base: PathBuf,
     lock: File,
     id: FileId,
-    marker: FileId,
+    pub(super) marker: FileId,
+    pub(super) recovery: Option<Audit>,
     binding: Binding,
     levels: usize,
     prefix: Option<PathBuf>,
@@ -128,6 +129,12 @@ fn allowed(input: &Resolved, parent: &Path) -> Result<()> {
     Ok(())
 }
 
+struct History {
+    plan: Digest256,
+    binding: Option<Binding>,
+    unresolved: bool,
+}
+
 impl Scope {
     fn open(input: &Resolved, parent: &Path, levels: usize, new: bool) -> Result<Self> {
         allowed(input, parent)?;
@@ -176,6 +183,7 @@ impl Scope {
             lock,
             id,
             marker,
+            recovery: None,
             binding,
             levels,
             prefix: None,
@@ -244,6 +252,8 @@ impl Scope {
         };
         serde_json::to_writer(&mut file, &pin).map_err(|_| Fault::Io)?;
         file.sync_all()?;
+        #[cfg(test)]
+        tests::interrupt("after-pin-file");
         open_dir(Path::new("/tmp"))?.sync_all()?;
         self.witness = Some(pin);
         self.validate()
@@ -252,24 +262,90 @@ impl Scope {
     pub fn unpin(&mut self, run: &str) -> Result<()> {
         if self.witness.as_ref().is_some_and(|pin| pin.run == run) {
             self.validate()?;
+            #[cfg(test)]
+            tests::interrupt("before-unpin");
             fs::remove_file(witness_path(self.parent()))?;
+            #[cfg(test)]
+            tests::interrupt("after-unlink");
             self.witness = None;
             open_dir(Path::new("/tmp"))?.sync_all()?;
         }
         Ok(())
     }
 
+    fn inspect(
+        &mut self,
+        root: &Path,
+        run: &str,
+        recover: Option<&str>,
+        budget: Budget<'_>,
+    ) -> Result<History> {
+        budget.check()?;
+        let target = recover == Some(run);
+        FileId::private(root, true)?;
+        let pin = self.witness.as_ref().filter(|pin| pin.run == run);
+        let cached = !absent(&root.join(receipt::NAME))?;
+        if cached && pin.is_none() && !target {
+            let proof = Receipt::load(root, self)?;
+            return Ok(History {
+                plan: proof.plan,
+                binding: proof.binding,
+                unresolved: false,
+            });
+        }
+        let audit = read(root, self.id, budget)?;
+        let state = &audit.state;
+        if pin.is_some_and(|p| p.owner != Digest256::of(state.token.as_bytes()))
+            || state
+                .binding
+                .as_ref()
+                .is_some_and(|b| b.ancestors != self.binding.ancestors)
+        {
+            return Err(Fault::AmbiguousScope);
+        }
+        let released = state.phase == Phase::Released;
+        if released {
+            state.confirm_release()?;
+            if !absent(&root.join("work"))? {
+                return Err(Fault::Directory);
+            }
+            // Only migrate a fully audited, already inactive journal. A pin
+            // can only be retired by explicit recovery under the chosen lock.
+            if pin.is_none() && recover.is_none() {
+                self.validate()?;
+                Receipt::new(state, &audit.chain, audit.stamp, self)?.publish(
+                    root,
+                    &state.token,
+                    budget,
+                )?;
+            }
+        } else if cached {
+            return Err(Fault::UnverifiedHistory);
+        }
+        let history = History {
+            plan: state.plan.clone(),
+            binding: state.binding.clone(),
+            unresolved: pin.is_some() || !released,
+        };
+        if target {
+            self.recovery = Some(audit);
+        }
+        Ok(history)
+    }
+
     fn history(
-        &self,
+        &mut self,
         input: &Resolved,
         levels: usize,
         recover: Option<&str>,
         report: &mut Report,
+        budget: Budget<'_>,
     ) -> Result<Option<Vec<String>>> {
         let mut matched = false;
         let mut overlaps = self.levels == levels;
         let mut outstanding = Vec::new();
         for entry in fs::read_dir(&self.base)? {
+            budget.check()?;
             let path = entry?.path();
             if path.ends_with("scope") {
                 continue;
@@ -279,20 +355,16 @@ impl Scope {
                 .and_then(|n| n.to_str())
                 .filter(|n| valid_id(n))
                 .ok_or(Fault::Directory)?;
-            let (state, _) = read(&path, self.id).inspect_err(|_| {
-                report.cleanup = Cleanup::Unverified;
-                report.evidence_parent_levels = vec![self.levels];
-                report.run_id = Some(name.into());
-                report.evidence = Some(Path::new(SCOPE).join(name));
-            })?;
-            let pinned = self.witness.as_ref().filter(|pin| pin.run == state.run);
-            if pinned.is_some_and(|pin| pin.owner != Digest256::of(state.token.as_bytes())) {
-                return Err(Fault::AmbiguousScope);
-            }
-            let unresolved = pinned.is_some()
-                || state.conflict.is_some()
-                || state.phase != Phase::Released
-                || !absent(&path.join("work"))?;
+            let state = self
+                .inspect(&path, name, recover, budget)
+                .inspect_err(|_| {
+                    report.cleanup = Cleanup::Unverified;
+                    report.evidence_parent_levels = vec![self.levels];
+                    report.run_id = Some(name.into());
+                    report.evidence = Some(Path::new(SCOPE).join(name));
+                })?;
+            budget.check()?;
+            let unresolved = state.unresolved;
             if let Some(b) = &state.binding
                 && b.ancestors != self.binding.ancestors
             {
@@ -324,7 +396,7 @@ impl Scope {
                     .binding
                     .as_ref()
                     .is_none_or(|b| b.branch == self.binding.branch);
-                outstanding.push(state.run);
+                outstanding.push(name.to_owned());
             }
             matched |= same || recover == Some(name);
         }
@@ -342,7 +414,9 @@ impl Scope {
         nearest: &Path,
         recover: Option<&str>,
         report: &mut Report,
+        budget: Budget<'_>,
     ) -> Result<Self> {
+        budget.check()?;
         allowed(input, nearest)?;
         let temp = Path::new("/tmp").symlink_metadata()?;
         if !temp.is_dir() || temp.mode() & 0o1000 == 0 {
@@ -359,6 +433,7 @@ impl Scope {
         // Nonblocking locks, always from the filesystem root toward the leaf.
         // Look for displaced scopes even along the still missing suffix.
         for &(level, parent) in parents.iter().rev() {
+            budget.check()?;
             if level >= levels && !absent(&parent.join(SCOPE))? {
                 report.evidence_parent_levels.push(level);
                 held.push(Scope::open(input, parent, level, false)?);
@@ -371,8 +446,9 @@ impl Scope {
 
         let mut candidates = Vec::new();
         let mut pending = Vec::new();
-        for (i, h) in held.iter().enumerate() {
-            if let Some(outstanding) = h.history(input, levels, recover, report)? {
+        for (i, h) in held.iter_mut().enumerate() {
+            budget.check()?;
+            if let Some(outstanding) = h.history(input, levels, recover, report, budget)? {
                 candidates.push(i);
                 pending.extend(outstanding);
             }
@@ -395,11 +471,15 @@ impl Scope {
             {
                 return Err(Fault::Directory);
             }
+            budget.check()?;
             report.evidence_parent_levels.push(levels);
             held.push(Scope::open(input, nearest, levels, true)?);
             held.len() - 1
         };
-        held.iter().try_for_each(Scope::validate)?;
+        for scope in &held {
+            budget.check()?;
+            scope.validate()?;
+        }
         let now = if recover.is_some() {
             crate::local::recovery_parent(input)
         } else {
@@ -409,6 +489,7 @@ impl Scope {
             return Err(Fault::Directory);
         }
         for &(level, path) in &parents {
+            budget.check()?;
             if level >= levels
                 && !absent(&path.join(SCOPE))?
                 && !held.iter().any(|h| h.levels == level)
@@ -432,6 +513,7 @@ impl Scope {
             scope.binding.prefix = Some((levels, before));
             scope.prefix = Some(nearest.to_owned());
         }
+        budget.check()?;
         Ok(scope)
     }
 }

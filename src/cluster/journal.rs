@@ -1,8 +1,12 @@
 //! The private scope lock serializes acquisition and recovery. Each synced
 //! line commits one complete snapshot, chained to the preceding exact bytes.
 use super::*;
+mod receipt;
 mod scope;
+#[cfg(test)]
+mod tests;
 use process::Process;
+use receipt::{Receipt, Stamp};
 use scope::Scope;
 use std::{
     collections::BTreeMap,
@@ -133,10 +137,16 @@ pub(super) struct Journal {
     scope_lock: Scope,
     file: File,
     chain: Digest256,
+    stamp: Stamp,
     pub root: PathBuf,
     pub work: PathBuf,
     pub state: State,
 }
+
+const MAX_LOG: u64 = 64 * 1024 * 1024;
+// Stop starting helpers before the reader limit. Release still needs space
+// for repeated identity checks, Docker inspections and the final record.
+const SHUTDOWN_RESERVE: u64 = 4 * 1024 * 1024;
 
 const SCOPE: &str = ".etl-pg";
 const LOG: &str = "journal.jsonl";
@@ -166,26 +176,59 @@ fn small_file(path: &Path, id: FileId) -> Result<Vec<u8>> {
     if bytes.len() > 4096 {
         return Err(Fault::Directory);
     }
+    #[cfg(test)]
+    tests::count(|c| c.small_bytes += bytes.len());
     Ok(bytes)
 }
 
-fn read(root: &Path, scope: FileId) -> Result<(State, Digest256)> {
+struct Audit {
+    state: State,
+    chain: Digest256,
+    stamp: Stamp,
+}
+
+fn read(root: &Path, scope: FileId, budget: Budget<'_>) -> Result<Audit> {
+    budget.check()?;
     let dir = FileId::private(root, true)?;
     let path = root.join(LOG);
     let id = FileId::private(&path, false)?;
     let mut chain = Digest256::of(b"etl-pg-v1");
-    let mut last = None;
+    let mut last: Option<State> = None;
     let file = open_private(&path, id)?;
-    if file.metadata()?.len() > 64 * 1024 * 1024 {
+    #[cfg(test)]
+    tests::count(|c| c.logs += 1);
+    let stamp = Stamp::from(&file.metadata()?);
+    if stamp.len > MAX_LOG {
         return Err(Fault::InterruptedJournal);
     }
-    let mut reader = BufReader::new(file);
+    let marker = FileId::private(&root.join(MARKER), false)?;
+    let token = small_file(&root.join(MARKER), marker)?;
+    let mut reader = BufReader::new(file.take(stamp.len));
     let mut line = Vec::new();
+    let mut conflict = false;
     loop {
+        budget.check()?;
         line.clear();
-        if reader.read_until(b'\n', &mut line)? == 0 {
+        // Keep checking even for a torn record with no newline.
+        while reader
+            .by_ref()
+            .take(64 * 1024)
+            .read_until(b'\n', &mut line)?
+            > 0
+        {
+            budget.check()?;
+            if line.ends_with(b"\n") {
+                break;
+            }
+        }
+        if line.is_empty() {
             break;
         }
+        #[cfg(test)]
+        tests::count(|c| {
+            c.log_bytes += line.len();
+            c.snapshots += 1;
+        });
         let (hash, checksum, state): (Digest256, Digest256, State) =
             serde_json::from_slice(&line).map_err(|_| Fault::InterruptedJournal)?;
         if !line.ends_with(b"\n")
@@ -197,9 +240,9 @@ fn read(root: &Path, scope: FileId) -> Result<(State, Digest256)> {
             || state.uid != uid()
             || !valid_id(&state.run)
             || !root.ends_with(&state.run)
-            || state.marker != FileId::private(&root.join(MARKER), false)?
+            || state.marker != marker
             || state.token.len() != 64
-            || small_file(&root.join(MARKER), state.marker)? != state.token.as_bytes()
+            || token != state.token.as_bytes()
         {
             return Err(Fault::InterruptedJournal);
         }
@@ -216,10 +259,41 @@ fn read(root: &Path, scope: FileId) -> Result<(State, Digest256)> {
         {
             return Err(Fault::UnverifiedHistory);
         }
+        if (last.is_none() && state.phase != Phase::Intent)
+            || (conflict && state.conflict.is_none())
+            || last.as_ref().is_some_and(|prior| {
+                prior.phase == Phase::Released
+                    || prior.plan != state.plan
+                    || prior.owner != state.owner
+                    || prior.binding != state.binding
+            })
+            || (state.phase == Phase::Released
+                && last
+                    .as_ref()
+                    .is_none_or(|prior| prior.phase != Phase::Removing))
+        {
+            return Err(Fault::UnverifiedHistory);
+        }
+        conflict |= state.conflict.is_some();
         chain = Digest256::of(&line);
         last = Some(state);
     }
-    Ok((last.ok_or(Fault::InterruptedJournal)?, chain))
+    let state = last.ok_or(Fault::InterruptedJournal)?;
+    if reader.get_ref().limit() != 0
+        || stamp != Stamp::from(&reader.get_ref().get_ref().metadata()?)
+        || FileId::private(&path, false)? != id
+        || FileId::private(&root.join(MARKER), false)? != marker
+        || small_file(&root.join(MARKER), marker)? != token
+        || FileId::private(root, true)? != dir
+    {
+        return Err(Fault::InterruptedJournal);
+    }
+    budget.check()?;
+    Ok(Audit {
+        state,
+        chain,
+        stamp,
+    })
 }
 
 impl Journal {
@@ -228,17 +302,22 @@ impl Journal {
         parent: &Path,
         recover: Option<&str>,
         report: &mut Report,
+        budget: Budget<'_>,
     ) -> Result<Self> {
         if recover.is_some_and(|s| !valid_id(s)) {
             return Err(Fault::Identity);
         }
-        let scope_lock = Scope::locate(input, parent, recover, report).inspect_err(|_| {
-            if !report.evidence_parent_levels.is_empty() {
-                report.cleanup = Cleanup::Unverified;
-                report.evidence.get_or_insert_with(|| PathBuf::from(SCOPE));
-            }
-        })?;
-        if recover.is_none() && scope_lock.parent() != parent {
+        let mut scope_lock =
+            Scope::locate(input, parent, recover, report, budget).inspect_err(|_| {
+                if !report.evidence_parent_levels.is_empty() {
+                    report.cleanup = Cleanup::Unverified;
+                    report.evidence.get_or_insert_with(|| PathBuf::from(SCOPE));
+                }
+            })?;
+        budget.check()?;
+        // The first audit may have published receipts on a different
+        // filesystem or consumed some of the initial free space.
+        if recover.is_none() {
             report.storage.observe(free(scope_lock.parent()))?;
         }
         let base = scope_lock.parent().join(SCOPE);
@@ -249,20 +328,34 @@ impl Journal {
         };
         let root = base.join(&run);
         let work = root.join("work");
-        report.evidence = Some(Path::new(SCOPE).join(&run));
-        report.run_id = Some(run.clone());
+        if recover.is_some() {
+            report.evidence = Some(Path::new(SCOPE).join(&run));
+            report.run_id = Some(run.clone());
+        }
         let path = root.join(LOG);
-        let (state, chain) = if recover.is_some() {
-            let (state, chain) = read(&root, scope)?;
+        let (state, chain, audited) = if recover.is_some() {
+            let Audit {
+                state,
+                chain,
+                stamp,
+            } = scope_lock.recovery.take().ok_or(Fault::Directory)?;
             if state.plan != *input.plan().digest() {
                 return Err(Fault::Identity);
             }
             if state.phase != Phase::Released && state.owner.alive()? {
                 return Err(Fault::ActiveOwner);
             }
-            (state, chain)
+            budget.check()?;
+            (state, chain, Some(stamp))
         } else {
+            #[cfg(test)]
+            let budget = tests::before_allocation(budget);
+            budget.check()?;
+            // Once allocated, commit intent and pin even on cancellation.
+            // Lease::release then owns cleanup with a fresh grace period.
             let directory = mkdir(&root)?;
+            report.evidence = Some(Path::new(SCOPE).join(&run));
+            report.run_id = Some(run.clone());
             report.cleanup = Cleanup::Unverified;
             let token = random()?;
             let marker = create(&root.join(MARKER), token.as_bytes())?;
@@ -300,13 +393,19 @@ impl Journal {
                     failures: vec![],
                 },
                 Digest256::of(b"etl-pg-v1"),
+                None,
             )
         };
         let file = OpenOptions::new()
             .append(true)
             .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
             .open(path)?;
+        let stamp = Stamp::from(&file.metadata()?);
+        if audited.map_or(stamp.len != 0, |prior| stamp != prior) {
+            return Err(Fault::InterruptedJournal);
+        }
         let mut j = Self {
+            stamp,
             scope_lock,
             file,
             root,
@@ -316,12 +415,16 @@ impl Journal {
         };
         j.validate()?;
         if recover.is_none() {
-            j.record(Phase::Intent)?
+            #[cfg(test)]
+            tests::interrupt("before-intent");
+            j.record(Phase::Intent)?;
+            #[cfg(test)]
+            tests::interrupt("after-intent");
         }
-        if j.state.phase == Phase::Released {
-            j.scope_lock.unpin(&j.state.run)?;
-        } else {
+        if j.state.phase != Phase::Released {
             j.scope_lock.pin(&j.state)?;
+            #[cfg(test)]
+            tests::interrupt("after-pin");
         }
         Ok(j)
     }
@@ -354,11 +457,15 @@ impl Journal {
     pub fn validate(&self) -> Result<()> {
         let s = &self.state;
         self.scope_lock.validate()?;
+        let file = self.file.metadata()?;
+        if Stamp::from(&file) != self.stamp {
+            return Err(Fault::InterruptedJournal);
+        }
         if self.root.canonicalize()? != self.root
             || FileId::private(self.root.parent().ok_or(Fault::Directory)?, true)? != s.scope
             || FileId::private(&self.root, true)? != s.root
             || FileId::private(&self.root.join(LOG), false)? != s.journal
-            || FileId::from(&self.file.metadata()?) != s.journal
+            || FileId::from(&file) != s.journal
             || FileId::private(&self.root.join(MARKER), false)? != s.marker
             || small_file(&self.root.join(MARKER), s.marker)? != s.token.as_bytes()
         {
@@ -401,16 +508,61 @@ impl Journal {
 
     pub fn record(&mut self, phase: Phase) -> Result<()> {
         self.validate()?;
+        if self.state.phase == Phase::Released {
+            return Err(Fault::UnverifiedHistory);
+        }
         self.state.phase = phase;
+        if phase == Phase::Released {
+            self.state.confirm_release()?;
+            #[cfg(test)]
+            tests::interrupt("before-released");
+        }
         let mut line = serde_json::to_vec(&(&self.chain, digest(&self.state)?, &self.state))
             .map_err(|_| Fault::Io)?;
         line.push(b'\n');
+        let limit = match phase {
+            Phase::Releasing | Phase::Removing | Phase::Unresolved | Phase::Released => MAX_LOG,
+            _ => MAX_LOG - SHUTDOWN_RESERVE,
+        };
+        let end = self
+            .stamp
+            .len
+            .checked_add(line.len() as u64)
+            .filter(|&n| n <= limit)
+            .ok_or(Fault::JournalFull)?;
         self.file.write_all(&line)?;
         self.file.sync_data()?;
-        self.chain = Digest256::of(&line);
-        if phase == Phase::Released {
-            self.scope_lock.unpin(&self.state.run)?;
+        self.stamp = Stamp::from(&self.file.metadata()?);
+        if self.stamp.len != end {
+            return Err(Fault::InterruptedJournal);
         }
+        self.chain = Digest256::of(&line);
+        Ok(())
+    }
+
+    pub fn release(&mut self, deadline: Instant) -> Result<()> {
+        let budget = Budget {
+            deadline,
+            cancel: None,
+        };
+        budget.check()?;
+        match self.state.phase {
+            Phase::Released => (), // An explicitly audited retry.
+            Phase::Removing => {
+                self.record(Phase::Released)?;
+                #[cfg(test)]
+                tests::interrupt("after-released");
+            }
+            _ => return Err(Fault::UnverifiedHistory),
+        }
+        self.validate()?;
+        let proof = Receipt::new(&self.state, &self.chain, self.stamp, &self.scope_lock)?;
+        proof.publish(&self.root, &self.state.token, budget)?;
+        self.validate()?;
+        budget.check()?;
+        self.scope_lock.unpin(&self.state.run)?;
+        #[cfg(test)]
+        tests::interrupt("after-unpin");
         Ok(())
     }
 
@@ -439,9 +591,15 @@ impl Journal {
     }
 
     pub fn remove_work(&mut self, deadline: Instant) -> Result<()> {
+        let budget = Budget {
+            deadline,
+            cancel: None,
+        };
+        budget.check()?;
         self.validate()?;
         if self.state.work.is_some() && !absent(&self.work)? {
             for entry in fs::read_dir(&self.work)? {
+                budget.check()?;
                 let name = entry?.file_name();
                 if !self
                     .state
@@ -453,13 +611,21 @@ impl Journal {
             }
             check_tree(&self.work, self.state.root.dev, deadline, self.state.route)?;
             self.validate()?;
+            budget.check()?;
+            #[cfg(test)]
+            tests::interrupt("before-remove");
             fs::remove_dir_all(&self.work)?;
+            #[cfg(test)]
+            tests::interrupt("after-remove");
             File::open(&self.root)?.sync_all()?;
+            #[cfg(test)]
+            tests::interrupt("after-remove-sync");
         }
         if !absent(&self.work)? {
             return Err(Fault::Directory);
         }
         self.state.work = None;
+        self.state.pending_entry = None;
         self.state.entries.clear();
         Ok(())
     }

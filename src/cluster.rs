@@ -40,6 +40,7 @@ pub(crate) enum Fault {
     IdentityConflict,
     Transport,
     InterruptedJournal,
+    JournalFull,
     Io,
     MissingTool,
     MissingImage,
@@ -193,6 +194,24 @@ enum Conflict {
     Sql(Option<sql::Stamp>),
 }
 
+#[derive(Clone, Copy)]
+struct Budget<'a> {
+    deadline: Instant,
+    cancel: Option<&'a AtomicBool>,
+}
+
+impl Budget<'_> {
+    fn check(self) -> Result<()> {
+        if Instant::now() >= self.deadline {
+            return Err(Fault::Deadline);
+        }
+        if self.cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(Fault::Cancelled);
+        }
+        Ok(())
+    }
+}
+
 struct Lease<'a> {
     input: &'a Resolved,
     cancel: &'a AtomicBool,
@@ -216,13 +235,12 @@ impl Verified<'_, '_> {
 
 impl<'b> Lease<'b> {
     fn guard(&mut self) -> Result<()> {
-        if Instant::now() >= self.deadline {
-            return Err(Fault::Deadline);
+        Budget {
+            deadline: self.deadline,
+            cancel: (!self.releasing).then_some(self.cancel),
         }
+        .check()?;
         if !self.releasing {
-            if self.cancel.load(Ordering::Acquire) {
-                return Err(Fault::Cancelled);
-            }
             self.report.storage.observe(free(&self.journal.root))?;
             if let Some(root) = &self.docker_root {
                 self.report.docker_storage.observe(free(root))?;
@@ -361,25 +379,30 @@ impl<'b> Lease<'b> {
             }
             return;
         }
-        if self.journal.state.phase == Phase::Released {
-            self.report.cleanup = Cleanup::Released;
-            self.report
-                .released
-                .clone_from(&self.journal.state.released);
-            return;
-        }
         self.releasing = true;
         self.deadline = Instant::now()
             + Duration::from_secs(self.input.plan().experiment().shutdown_grace_s.get().into());
+        if self.journal.state.phase == Phase::Released {
+            // Discovery fully audited the requested run. Finish a possible
+            // interrupted publication with the independent cleanup budget.
+            match self.journal.release(self.deadline) {
+                Ok(()) => self.report.cleanup = Cleanup::Released,
+                Err(e) => self.report.failed(Resource::Directory, e),
+            }
+            return;
+        }
         if self.report.recovery
             && self.journal.state.phase == Phase::Removing
             && journal::absent(&self.journal.work) == Ok(true)
         {
-            if let Err(e) = self
-                .journal
-                .remove_work(self.deadline)
-                .and_then(|()| self.journal.record(Phase::Released))
-            {
+            if let Err(e) = self.journal.remove_work(self.deadline).and_then(|()| {
+                self.report.released(Resource::Directory);
+                self.journal
+                    .state
+                    .released
+                    .clone_from(&self.report.released);
+                self.journal.release(self.deadline)
+            }) {
                 self.report.failed(Resource::Directory, e);
             } else {
                 self.report.cleanup = Cleanup::Released;
@@ -439,6 +462,15 @@ impl<'b> Lease<'b> {
             Err(e) => self.report.failed(Resource::Cluster, e),
         }
         if stopped.is_ok() && self.report.failures.is_empty() {
+            // Removing is the recovery point if the directory disappears
+            // before the final record. Persist the completed checks first.
+            self.journal
+                .state
+                .released
+                .clone_from(&self.report.released);
+            self.journal.state.failures.clear();
+            self.journal.state.helper = None;
+            self.journal.state.helper_intent = false;
             let removed = self
                 .step(Phase::Removing)
                 .and_then(|()| self.journal.remove_work(self.deadline));
@@ -449,11 +481,6 @@ impl<'b> Lease<'b> {
         } else {
             self.report.failed(Resource::Directory, Fault::Identity);
         }
-        let phase = if self.report.failures.is_empty() {
-            Phase::Released
-        } else {
-            Phase::Unresolved
-        };
         self.journal
             .state
             .released
@@ -462,10 +489,13 @@ impl<'b> Lease<'b> {
             .state
             .failures
             .clone_from(&self.report.failures);
-        if let Err(e) = self.journal.record(phase) {
+        if self.report.failures.is_empty() {
+            match self.journal.release(self.deadline) {
+                Ok(()) => self.report.cleanup = Cleanup::Released,
+                Err(e) => self.report.failed(Resource::Directory, e),
+            }
+        } else if let Err(e) = self.journal.record(Phase::Unresolved) {
             self.report.failed(Resource::Directory, e);
-        } else if phase == Phase::Released {
-            self.report.cleanup = Cleanup::Released;
         }
     }
 }
@@ -522,13 +552,15 @@ pub(crate) fn with_cluster(
             crate::local::check_paths(input)
         }
         .map_err(|_| Fault::Directory)?;
+        let budget = Budget {
+            deadline,
+            cancel: Some(cancel),
+        };
+        budget.check()?;
         if recover.is_none() {
-            if cancel.load(Ordering::Acquire) {
-                return Err(Fault::Cancelled);
-            }
             report.storage.observe(free(&parent))?;
         }
-        let journal = Journal::open(input, &parent, recover, &mut report)?;
+        let journal = Journal::open(input, &parent, recover, &mut report, budget)?;
         report.cleanup = Cleanup::Unverified;
         report.original_error = journal.state.primary;
         report.previous_failures.clone_from(&journal.state.failures);
@@ -589,7 +621,7 @@ mod tests {
         pub(super) static CANCEL_AT:Cell<Option<Phase>>=const{Cell::new(None)};
     }
 
-    fn input(root: &Path) -> Resolved {
+    pub(super) fn input(root: &Path) -> Resolved {
         Config::parse("schema_version=1\netl_path='missing'\nrevision='HEAD'\noutput_root='unused'\nrows=1000\n")
             .unwrap().resolve(root,Overrides{pg_bindir:Some("bin".into()),..Overrides::default()}).unwrap()
     }
@@ -645,7 +677,17 @@ mod tests {
         let mut report = check(&input, &cancel, None);
         let run = report.run_id.clone().unwrap();
         assert_eq!(report.cleanup, Cleanup::Released);
-        let mut old = Journal::open(&input, dir.path(), Some(&run), &mut report).unwrap();
+        let mut old = Journal::open(
+            &input,
+            dir.path(),
+            Some(&run),
+            &mut report,
+            Budget {
+                deadline: Instant::now() + Duration::from_secs(10),
+                cancel: Some(&cancel),
+            },
+        )
+        .unwrap();
         old.state.server = Some(
             serde_json::from_value(serde_json::json!({
                 "system_identifier":"333","start_epoch_s":1234,"slots":0,"settings":{}
@@ -657,9 +699,9 @@ mod tests {
             resource: Resource::Slots,
             cause: Fault::Identity,
         });
-        old.record(Phase::Unresolved).unwrap();
+        old.append_legacy(Phase::Unresolved);
         old.state.failures.clear();
-        old.record(Phase::Released).unwrap();
+        old.append_legacy(Phase::Released);
         drop(old);
         for id in [Some(run.as_str()), None] {
             let refused = check(&input, &cancel, id);
