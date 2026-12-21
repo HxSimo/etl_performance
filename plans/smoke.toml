@@ -1,0 +1,7 @@
+schema_version = 1
+etl_path = "../../etl"
+revision = "2f8ea8a4b5e17576470b25f6c2c44a2b9e55926f"
+output_root = "smoke-output"
+rows = 1000
+widths = [8]
+destinations = ["null"]

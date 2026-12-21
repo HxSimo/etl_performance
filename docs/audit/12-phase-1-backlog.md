@@ -12,6 +12,17 @@
 - **Tests** — Review example success, missing metrics, accepted-only write, timeout, invalid data and cleanup failure records against the contract.
 - **Deliverables** — Scope crosswalk, endpoint glossary, versioned plan and result examples, open decision log.
 
+The [risk assessment](11-risk-assessment.md) maps to the following work. See the [time glossary](08-benchmark-methodology.md#time-contract), [schema 1 examples](10-proposed-architecture.md#inputs-and-comparison-identity) and [open decisions](11-risk-assessment.md#decision-and-unresolved-questions).
+
+| Assessed requirement | Owner or disposition |
+|---|---|
+| Independent local tool, intent, endpoint and failure contracts, capabilities and redaction | Tasks 1–2. Task 3 verifies revisions, pinned release builds and driver support. |
+| PG18 isolation on both backends, resource ownership, cancellation and reset | Tasks 4 and 6. Docker isolation and cleanup still need real trials. |
+| Ordered BIGINT and INT4 fixtures, 1/1 COPY, Null accounting, DuckLake persistence, correctness | Tasks 5–7. Task 8 checks reference scale. Sink contrasts cannot isolate sink latency. |
+| Timing, CPU, RSS, native telemetry, handoff and per-batch attribution | Tasks 6–7 and 10. Ready stays optional. No exact wait attribution from aggregate counters. Advanced PMU and heap profiles are deferred. |
+| Repetition, A/A, paired comparisons, signed observer effects, replayable reports and historical validation | Tasks 8–11. Noise, overhead and sensitivity need experiments. Automated regression gates are excluded. |
+| CDC, recovery, wider concurrency, other sinks, Parquet results, service and UI | Outside v0.1. Preserve extension points in the contracts. |
+
 ## 2 · Bootstrap the local CLI and preflight
 
 - **Objective** — Turn a plan into an explicit, validated experiment before any mutation.

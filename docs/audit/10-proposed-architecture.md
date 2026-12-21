@@ -1,6 +1,6 @@
 # 10 · Proposed Lab architecture
 
-[Audit index](00-executive-summary.md) · PROPOSED. This is a design for a local Linux CLI specialized for Supabase ETL. Nothing in this layout has been implemented. [Inputs and evidence](09-feasibility-experiments.md) establish which pieces can be reused.
+[Audit index](00-executive-summary.md) · PROPOSED. This is a design for a local Linux CLI specialized for Supabase ETL. Phase 1A implements the contracts, plan inspection and read-only preflight. The execution lifecycle below remains proposed. [Inputs and evidence](09-feasibility-experiments.md) establish which pieces can be reused.
 
 ## Main decision
 
@@ -76,8 +76,31 @@ docs/              audit, runbook, schema and limits
 
 ## Inputs and comparison identity
 
-- Proposed commands are `doctor`, `run PLAN` and `compare RUN_SET`. A read-only doctor reports capabilities and reasons. A run resolves local commits to full SHAs, disallows arbitrary executables in plans, displays the resolved resource scope and writes the predeclared order before trials.
-- Require schema version, ETL path and refs, toolchain/profile, PG backend, bindir or image digest and expected major, output root, row count, payload widths, sink set, worker/connection limits, pool, buffer mode, memory and batch settings, deadline, warmups, pairs, order seed and observation mode. Parse to typed ranges. Precedence is explicit CLI override, plan, documented default. Reject external DSNs, inherited PG service settings, existing output paths and unsupported combinations. Choose ports, identifiers and ephemeral secrets internally.
+Run from the Lab root with Rust 1.95 or newer on Linux. Both commands inspect one plan without creating its output directory.
+
+```bash
+cargo run --locked -- plan plans/smoke.toml
+cargo run --locked -- plan plans/reference.toml --mode diagnostic --width 32 --json
+cargo run --locked -- doctor plans/smoke.toml --json
+```
+
+[Smoke](../../plans/smoke.toml) and [reference](../../plans/reference.toml) use the audited ETL ref and expect a sibling checkout. Use a UTF-8 TOML file up to 1 MiB. Unknown keys fail. Explicit flags override file values, then the defaults below apply. `--rows`, `--mode`, `--backend` and `--pg-bindir` replace the corresponding values. `--width` and `--destination` each replace a whole set with one selection. Conflicting settings fail after merging.
+
+| TOML inputs | Schema 1 rules |
+|---|---|
+| `schema_version`, `etl_path`, `revision`, `output_root`, `rows` | All required. Version 1, local checkout, simple local ref or object name, new private directory and row count. Never put secrets in plans. Use paths relative to the file or absolute paths. Keep output disjoint from inputs, without parent traversal or Git metadata. Existing resource path components must be real directories. Unset `PGSERVICE` and `PGSERVICEFILE`. |
+| `platform`, `postgres_version`, `backend` | Fixed `"linux"` and `"18.7"`. Default `"native"` uses `pg_bindir` (default `/usr/lib/postgresql/18/bin`). Doctor probes custom directories only on PATH or explicitly selected by `--pg-bindir`. For `"docker"` omit `pg_bindir` and supply `image_digest` as `sha256:` plus 64 hex digits for the local postgres image. |
+| `widths`, `exploratory` | Default `[0]` selects INT4. Use 8, 32 or 128 for INT4 arrays. Set `rows` to 1000 or 100000. Only explicit `exploratory = true` selects larger sizes, bounded by the largest generated INT4 value. |
+| `destinations`, `extension_root` | Default `["null"]`. Include `"ducklake"` for local storage with an owned PostgreSQL catalog. Only then specify the vendored root (default `extensions`, containing `2.0.1/<platform>/`). |
+| `mode`, deadlines | Default `"stock"` requests the unmodified driver. `"diagnostic"` explicitly requests separate per-batch instrumentation. Positive `setup_timeout_s`, `child_timeout_s`, `shutdown_grace_s` default to 120, 600, 60. See [08](08-benchmark-methodology.md) for fixed build and COPY settings, also expanded in JSON. |
+| `warmups`, `candidate`, `pairs`, `order_seed` | Default zero warmups for smoke, otherwise at least one (default one). Optional candidate ref enables pairing inputs, default 12 pairs and seed 1329. Set 6 pairs explicitly for the proposed A/A pilot. Scheduling belongs to Task 8. |
+
+`--json` emits one document with a `plan` or `environment` and the names of applied overrides, or an `error`. Exit 0 means successful inspection, 1 an I/O failure, 2 invalid arguments or configuration and 3 an unavailable, incompatible or unknown required local check. Doctor separates optional tools and deferred verification from required local checks. It queries installed tools with a two-second deadline per command, ignores user Docker contexts and uses only `/var/run/docker.sock`. File presence cannot establish extension compatibility. Host memory, available parallelism and disk bytes do not certify effective limits or sufficient capacity. No toolchain installs, image pulls, builds or servers.
+
+The schema 1 plan digest is lowercase SHA-256 over compact UTF-8 JSON `[1, experiment]` in [struct field order](../../src/plan.rs), using integer numbers, sorted unique widths and destinations (Null first), and no maps. All resolved settings and input fingerprints are included. Local paths use SHA-256 of normalized absolute path bytes, refs use SHA-256 of the supplied name. Moving a plan to different resolved paths changes its identity. Retain the original TOML and overrides privately for replay. Override provenance, application version, runtime IDs, timestamps and host observations are outside the digest. A matching plan does not establish revision, build or execution equality. Unsupported schema versions fail. [Plan tests](../../tests/plans.rs) and [trial examples](../../tests/contract.rs) exercise these contracts.
+
+The proposed `run PLAN` will resolve local commits to full SHAs, disallow arbitrary executables, display resource scope, choose ports, identifiers and ephemeral secrets internally, and save the order before trials. For `compare RUN_SET` preserve the following requirements.
+
 - Record independent hashes for build identity (commit, tree, lock, features, patches, compiler, flags, allocator, binary), workload (generator, source schema and values, settings), treatment (stock, export or diagnostics, probe set, filters and sampling settings), backend and effective resources, execution host and analysis recipe. A/B allows the declared revision and resulting changes in binary identity. Surface dependency drift and forbid a causal single-change claim when builds differ beyond that change. A/A requires exact binary equality. Reject mixed backends or treatments in revision comparisons. Record nuisance IDs such as random ports separately.
 - Compatibility evidence per revision includes metadata, actual build, CLI signature, report fixtures, recognized units, terminal predicate, supported metric set and smoke results. For example, CLI `ducklake` becomes JSON `duck_lake` in [09](09-feasibility-experiments.md). Keep this mapping explicit. Reject semantic uncertainty. Optional missing fields retain a reason. Missing required fields fail the trial. A patch must satisfy [07](07-instrumentation.md) before being enabled.
 
@@ -97,7 +120,7 @@ docs/              audit, runbook, schema and limits
 | `plan.json`, `environment.json` | Experiment manifest with version, `experiment_id` for the campaign, distinct `run_id` per independent workload execution, schedule, backend, effective limits, clocks, hashes, host constraints and provenance. |
 | `trials/<id>/upstream.json` | Original machine report after secret screening, plus raw digest. Mark any redaction. Include bounded, sanitized diagnostics separately. |
 | `events.jsonl`, optional `metrics.prom` | Per-trial producer sequences, monotonic offsets, scope, source, value and unit. Within a run, `copy_attempt_id` identifies one table COPY attempt and scopes `partition_id` and `batch_id` to observed partitions and batches. `write_attempt_id` distinguishes individual write submissions or execution attempts, `transaction_id` and `commit_id` identify observed transactions and commit operations, and `event_id` identifies one event. These are conceptual roles. Include only applicable IDs, composing or generating them in the Lab as needed. Preserve stage boundaries, representation, outcomes, loss counts, dependencies and [links to shared operations](07-instrumentation.md). Keep any final native snapshot separate. Never put runtime IDs into metric labels. |
-| `result.json` | `run_id`, schema, treatment, endpoints, units, byte domains, direct measurements, formula IDs for derived values, CPU/RSS scope, expected and actual row/digest checks, reader version, validity, omissions, errors and cleanup. Null plus reason distinguishes missing, unsupported and censored from measured zero. |
+| `result.json` | `run_id`, schema, treatment, endpoints, units, byte domains, direct measurements, formula IDs for derived values, CPU/RSS scope, expected and actual row/digest checks, reader version, validity, omissions, errors and cleanup. Schema 1 uses tagged measurements with an explicit reason for unavailable observations. Zero and inapplicable values remain distinct. |
 | `comparison.json`, `report.md` | Inputs and hashes, denominators, raw pairs, confidence intervals, effect direction, noise budget, exclusions, correctness, diagnostic completeness, signed observer effects, thresholds and warnings, caveats and replay instructions. |
 
 Test the model with unknown fields, overflow, mixed units, missing clocks and interrupted writes. Test ownership with fake children, port collisions, wrong data directory, symlinks, cancelled builds, blocked pipes and orphan cleanup. Run the finite [smoke matrix](09-feasibility-experiments.md) before release measurements. Inject missing rows, duplicates, reordered arrays and wrong types. Freeze report fixtures at supported SHAs and synthetic statistical examples. A/A, probe overhead and a historical paired experiment validate different properties.

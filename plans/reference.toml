@@ -1,0 +1,7 @@
+schema_version = 1
+etl_path = "../../etl"
+revision = "2f8ea8a4b5e17576470b25f6c2c44a2b9e55926f"
+output_root = "reference-output"
+rows = 100000
+widths = [0, 8, 32, 128]
+destinations = ["null", "ducklake"]

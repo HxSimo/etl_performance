@@ -1,0 +1,21 @@
+[package]
+name = "etl-performance"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Plan and inspect local Supabase ETL initial COPY experiments"
+publish = false
+
+[dependencies]
+clap = { version = "4.5", default-features = false, features = ["derive", "std", "help", "usage", "error-context"] }
+rustix = { version = "1", features = ["fs", "process"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
+
+[dev-dependencies]
+tempfile = { version = "3", default-features = false }
+
+[lints.rust]
+unsafe_code = "forbid"
