@@ -40,6 +40,19 @@ pub fn load(path: &Path, overrides: Overrides) -> Result<Resolved, Issue> {
 /// Cluster helpers clear their entire environment before execution, including
 /// libpq service selectors. The observational commands retain the v1 check.
 pub fn load_isolated(path: &Path, overrides: Overrides) -> Result<Resolved, Issue> {
+    let input = resolve_file(path, overrides)?;
+    check_paths(&input)?;
+    Ok(input)
+}
+
+/// Recovery only needs an unambiguous output path. Never inspect its contents.
+pub fn load_recovery(path: &Path, overrides: Overrides) -> Result<Resolved, Issue> {
+    let input = resolve_file(path, overrides)?;
+    recovery_parent(&input)?;
+    Ok(input)
+}
+
+fn resolve_file(path: &Path, overrides: Overrides) -> Result<Resolved, Issue> {
     let bad = |_| {
         Issue::new(
             ErrorKind::Io,
@@ -52,9 +65,7 @@ pub fn load_isolated(path: &Path, overrides: Overrides) -> Result<Resolved, Issu
     let base = path
         .parent()
         .ok_or(Issue::invalid("config", "Expected a TOML file."))?;
-    let resolved = Config::parse(&source)?.resolve(base, overrides)?;
-    check_paths(&resolved)?;
-    Ok(resolved)
+    Config::parse(&source)?.resolve(base, overrides)
 }
 
 /// Missing inputs are capabilities. Existing aliases and non-directories
@@ -101,7 +112,7 @@ pub(crate) fn check_traversal(
     Ok(())
 }
 
-pub(crate) fn check_paths(resolved: &Resolved) -> Result<PathBuf, Issue> {
+fn check_inputs(resolved: &Resolved) -> Result<(), Issue> {
     directory(&resolved.checkout, "etl_path")?;
     if let Some(dir) = &resolved.bindir {
         directory(dir, "pg_bindir")?;
@@ -109,6 +120,27 @@ pub(crate) fn check_paths(resolved: &Resolved) -> Result<PathBuf, Issue> {
     if let Some(dir) = &resolved.extensions {
         directory(dir, "extension_root")?;
     }
+    Ok(())
+}
+
+pub(crate) fn recovery_parent(resolved: &Resolved) -> Result<PathBuf, Issue> {
+    check_inputs(resolved)?;
+    let bad = || {
+        Issue::invalid(
+            "output_root",
+            "Use an unambiguous output path without symlinks.",
+        )
+    };
+    let parent = directory(resolved.output.parent().ok_or_else(bad)?, "output_root")?;
+    match resolved.output.symlink_metadata() {
+        Ok(m) if m.is_dir() || m.is_file() => Ok(parent),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(parent),
+        _ => Err(bad()),
+    }
+}
+
+pub(crate) fn check_paths(resolved: &Resolved) -> Result<PathBuf, Issue> {
+    check_inputs(resolved)?;
     let ancestor = directory(&resolved.output, "output_root")?;
     if ancestor == resolved.output {
         return Err(Issue::invalid(

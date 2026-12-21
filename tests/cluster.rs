@@ -181,7 +181,7 @@ fn reconcile_partial_compose_and_cancellation_without_host_postgres() {
 #[test]
 fn wrong_compose_identity_never_authorizes_stop_or_deletion() {
     for case in ["wrong-mount", "wrong-image", "fail-cleanup"] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = scope::lab();
         let report = fake_docker(dir.path(), case, 54321);
         assert_eq!(report["passed"], false);
         assert_eq!(
@@ -354,7 +354,7 @@ if '-f' in sys.argv and sys.stdin.read()=='\\q\n':
 #[test]
 #[ignore = "uses a disposable foreground test process, Unix socket and loopback listener"]
 fn simulated_native_cycles_and_failures() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scope::lab();
     let root = dir.path();
     fs::create_dir(root.join("bin")).unwrap();
     fake_tools(&root.join("bin"));
@@ -377,7 +377,7 @@ fn simulated_native_cycles_and_failures() {
     .iter()
     .enumerate()
     {
-        let trial = tempfile::tempdir().unwrap();
+        let trial = scope::lab();
         let tools = root.join("bin");
         let root = trial.path();
         let bin = root.join("bin");
@@ -484,7 +484,7 @@ fn simulated_native_cycles_and_failures() {
 #[test]
 #[ignore = "uses the installed Compose CLI offline to check the generated project"]
 fn render_private_compose_file() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scope::lab();
     let report = fake_docker(dir.path(), "wrong-mount", 12345);
     let work = dir
         .path()
@@ -633,7 +633,7 @@ fn active_owner_abandonment_recovery_and_repeated_release() {
 fn interrupted_journal_and_replaced_paths_are_never_deleted() {
     use std::{io::Write, os::unix::fs::symlink};
     for case in ["truncate", "rename", "symlink", "file", "token"] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = scope::lab();
         let root = dir.path();
         setup_helpers(
             root,
@@ -884,7 +884,7 @@ fn regression_closed_listener_is_not_endpoint_proof() {
 #[ignore = "uses a disposable loopback listener"]
 fn regression_recovery_checks_history_before_sql_and_stop() {
     for (system, started) in [(444, 1234), (333, 1235)] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = scope::lab();
         let root = dir.path();
         docker_server(root, 333, 1234);
         let first = served(root, "fail-stop", Route::Good);
@@ -959,7 +959,7 @@ fn assert_frozen(root: &Path, r: &Value) {
 #[test]
 fn first_sql_and_between_inspections_conflicts_freeze_every_dependent_object() {
     for case in ["first", "between"] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = scope::lab();
         let root = dir.path();
         docker_server(root, 333, 1234);
         if case == "first" {
@@ -989,7 +989,7 @@ fn first_sql_and_between_inspections_conflicts_freeze_every_dependent_object() {
 #[test]
 fn recovery_pins_both_control_fields_and_retries_only_missing_proof() {
     for (sys, started) in [(444, 1234), (333, 1235), (333, 1234)] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = scope::lab();
         let root = dir.path();
         docker_server(root, 333, 1234);
         // Interrupt the second gate before any need for TCP in the default suite.
@@ -1032,7 +1032,7 @@ fn simulated_route_refusal_reassignment_and_last_stop_gate() {
         (Route::Reassigned, "ok", [3, 1, 2, 0, 0]),
         (Route::Good, "before-stop", [4, 2, 2, 0, 0]),
     ] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = scope::lab();
         let root = dir.path();
         docker_server(root, 333, 1234);
         let r = served(root, case, route);
@@ -1078,7 +1078,7 @@ fn libpq_rejects_plaintext_and_unauthenticated_peers() {
 #[test]
 fn already_stopped_recovery_checks_last_container_start_before_removal() {
     for changed in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = scope::lab();
         let root = dir.path();
         docker_server(root, 333, 1234);
         let first = fake_docker(root, "offline-fail-stop", 54321);
@@ -1102,3 +1102,6 @@ fn already_stopped_recovery_checks_last_container_start_before_removal() {
         }
     }
 }
+
+#[path = "cluster/scope.rs"]
+mod scope;

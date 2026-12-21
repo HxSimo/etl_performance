@@ -33,6 +33,8 @@ def signal(stage):
         import time
         time.sleep(10)
 if args[0]=='compose':
+    with (root/'allocations').open('a') as f: print(args[8],file=f)
+    if (root/'forbid-allocation').exists(): sys.exit(9)
     assert args[1:7]==['--project-directory','.','--env-file','/dev/null','-f','compose.json']
     assert args[9:]==['create','--no-build','--no-recreate','--pull','never','pg']
     name=args[8]

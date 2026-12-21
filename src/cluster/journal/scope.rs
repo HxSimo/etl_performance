@@ -1,0 +1,437 @@
+//! Locate original scopes by walking the resolved output, never the TOML path.
+//! Only private, locked .etl-pg directories can authorize journal access.
+use super::*;
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Binding {
+    ancestors: Digest256,
+    output: Digest256,
+    branch: Digest256,
+    // The existing prefix can extend past a previously selected scope.
+    prefix: Option<(usize, Digest256)>,
+}
+
+fn hash(path: &Path) -> Digest256 {
+    Digest256::of(path.as_os_str().as_encoded_bytes())
+}
+
+// Include the absolute location and every existing ancestor's device/inode.
+// A renamed tree can retain all the same inodes.
+fn ancestry(parent: &Path) -> Result<Digest256> {
+    let mut path = PathBuf::new();
+    let mut ids = Vec::new();
+    for component in parent.components() {
+        path.push(component);
+        let m = path.symlink_metadata().map_err(|_| Fault::Directory)?;
+        if !m.is_dir() {
+            return Err(Fault::Directory);
+        }
+        ids.push(FileId::from(&m));
+    }
+    Ok(Digest256::of(
+        &serde_json::to_vec(&(hash(parent), ids)).map_err(|_| Fault::Io)?,
+    ))
+}
+
+impl Binding {
+    fn new(parent: &Path, output: &Path) -> Result<Self> {
+        let branch = output
+            .strip_prefix(parent)
+            .map_err(|_| Fault::Directory)?
+            .components()
+            .next()
+            .ok_or(Fault::Directory)?;
+        Ok(Self {
+            ancestors: ancestry(parent)?,
+            output: hash(output),
+            branch: hash(&parent.join(branch)),
+            prefix: None,
+        })
+    }
+}
+
+// A moved evidence directory cannot witness its own disappearance. This
+// private, create-only witness can block a run. It cannot authorize cleanup.
+// Its location is independent of HOME, TMPDIR, plan location and overrides.
+fn witness_path(parent: &Path) -> PathBuf {
+    Path::new("/tmp").join(format!(".etl-pg-{}-{}", uid(), hash(parent).hex()))
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Witness {
+    version: V1,
+    scope: FileId,
+    ancestors: Digest256,
+    run: String,
+    owner: Digest256,
+    file: FileId,
+}
+
+pub(super) struct Scope {
+    base: PathBuf,
+    lock: File,
+    id: FileId,
+    marker: FileId,
+    binding: Binding,
+    levels: usize,
+    prefix: Option<PathBuf>,
+    witness: Option<Witness>,
+}
+
+fn read_witness(path: &Path) -> Result<Witness> {
+    let id = FileId::private(path, false)?;
+    let pin: Witness =
+        serde_json::from_slice(&small_file(path, id)?).map_err(|_| Fault::AmbiguousScope)?;
+    if pin.file != id {
+        return Err(Fault::AmbiguousScope);
+    }
+    Ok(pin)
+}
+
+fn open_dir(path: &Path) -> Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::NOFOLLOW).bits() as i32)
+        .open(path)
+        .map_err(|_| Fault::Directory)
+}
+
+fn allowed(input: &Resolved, parent: &Path) -> Result<()> {
+    let base = parent.join(SCOPE);
+    let pin = witness_path(parent);
+    if input.bindir.as_ref().is_some_and(|p| {
+        p.ends_with("postgresql/18/bin")
+            && p.parent().is_some_and(|install| base.starts_with(install))
+    }) || pin.starts_with(input.output())
+        || input.output().starts_with(&pin)
+        || base.starts_with(input.output())
+        || input.output().starts_with(&base)
+        || input
+            .output()
+            .components()
+            .any(|c| c.as_os_str() == ".etl-performance-builds" || c.as_os_str() == SCOPE)
+        || [
+            Some(&input.checkout),
+            input.bindir.as_ref(),
+            input.extensions.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|p| {
+            base.starts_with(p) || p.starts_with(&base) || pin.starts_with(p) || p.starts_with(&pin)
+        })
+    {
+        return Err(Fault::Directory);
+    }
+    Ok(())
+}
+
+impl Scope {
+    fn open(input: &Resolved, parent: &Path, levels: usize, new: bool) -> Result<Self> {
+        allowed(input, parent)?;
+        let base = parent.join(SCOPE);
+        let binding = Binding::new(parent, input.output())?;
+        let id = if new {
+            mkdir(&base)?
+        } else {
+            FileId::private(&base, true)?
+        };
+        let lock = open_dir(&base)?;
+        lock.try_lock().map_err(|_| Fault::ActiveOwner)?;
+        if FileId::from(&lock.metadata()?) != id
+            || ancestry(parent)? != binding.ancestors
+            || FileId::private(&base, true)? != id
+        {
+            return Err(Fault::Directory);
+        }
+        let index = base.join("scope");
+        let key = serde_json::to_vec(&(V1, id, uid())).map_err(|_| Fault::Io)?;
+        if new {
+            create(&index, &key)?;
+            lock.sync_all()?;
+            open_dir(parent)?.sync_all()?;
+        }
+        let marker = FileId::private(&index, false)?;
+        if small_file(&index, marker)? != key {
+            return Err(Fault::Directory);
+        }
+        let path = witness_path(parent);
+        let witness = if absent(&path)? {
+            None
+        } else {
+            let pin = read_witness(&path)?;
+            if pin.scope != id
+                || pin.ancestors != binding.ancestors
+                || !valid_id(&pin.run)
+                || absent(&base.join(&pin.run))?
+            {
+                return Err(Fault::AmbiguousScope);
+            }
+            Some(pin)
+        };
+        Ok(Self {
+            base,
+            lock,
+            id,
+            marker,
+            binding,
+            levels,
+            prefix: None,
+            witness,
+        })
+    }
+
+    pub fn parent(&self) -> &Path {
+        self.base.parent().expect("scope has a parent")
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if ancestry(self.parent())? != self.binding.ancestors
+            || FileId::private(&self.base, true)? != self.id
+            || FileId::from(&self.lock.metadata()?) != self.id
+            || FileId::private(&self.base.join("scope"), false)? != self.marker
+        {
+            return Err(Fault::Directory);
+        }
+        if let (Some(path), Some((_, expected))) = (&self.prefix, &self.binding.prefix)
+            && ancestry(path)? != *expected
+        {
+            return Err(Fault::Directory);
+        }
+        let path = witness_path(self.parent());
+        match &self.witness {
+            Some(pin) if *pin == read_witness(&path)? => Ok(()),
+            None if absent(&path)? => Ok(()),
+            _ => Err(Fault::AmbiguousScope),
+        }
+    }
+
+    pub fn id(&self) -> FileId {
+        self.id
+    }
+    pub fn binding(&self) -> Binding {
+        self.binding.clone()
+    }
+    pub fn sync(&self) -> Result<()> {
+        self.lock.sync_all()?;
+        Ok(())
+    }
+
+    pub fn pin(&mut self, state: &State) -> Result<()> {
+        self.validate()?;
+        let owner = Digest256::of(state.token.as_bytes());
+        if let Some(prior) = &self.witness {
+            if prior.run != state.run || prior.owner != owner {
+                return Err(Fault::AmbiguousScope);
+            }
+            return Ok(());
+        }
+        let path = witness_path(self.parent());
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)?;
+        let pin = Witness {
+            version: V1,
+            scope: self.id,
+            ancestors: self.binding.ancestors.clone(),
+            run: state.run.clone(),
+            owner,
+            file: FileId::from(&file.metadata()?),
+        };
+        serde_json::to_writer(&mut file, &pin).map_err(|_| Fault::Io)?;
+        file.sync_all()?;
+        open_dir(Path::new("/tmp"))?.sync_all()?;
+        self.witness = Some(pin);
+        self.validate()
+    }
+
+    pub fn unpin(&mut self, run: &str) -> Result<()> {
+        if self.witness.as_ref().is_some_and(|pin| pin.run == run) {
+            self.validate()?;
+            fs::remove_file(witness_path(self.parent()))?;
+            self.witness = None;
+            open_dir(Path::new("/tmp"))?.sync_all()?;
+        }
+        Ok(())
+    }
+
+    fn history(
+        &self,
+        input: &Resolved,
+        levels: usize,
+        recover: Option<&str>,
+        report: &mut Report,
+    ) -> Result<Option<Vec<String>>> {
+        let mut matched = false;
+        let mut overlaps = self.levels == levels;
+        let mut outstanding = Vec::new();
+        for entry in fs::read_dir(&self.base)? {
+            let path = entry?.path();
+            if path.ends_with("scope") {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| valid_id(n))
+                .ok_or(Fault::Directory)?;
+            let (state, _) = read(&path, self.id).inspect_err(|_| {
+                report.cleanup = Cleanup::Unverified;
+                report.evidence_parent_levels = vec![self.levels];
+                report.run_id = Some(name.into());
+                report.evidence = Some(Path::new(SCOPE).join(name));
+            })?;
+            let pinned = self.witness.as_ref().filter(|pin| pin.run == state.run);
+            if pinned.is_some_and(|pin| pin.owner != Digest256::of(state.token.as_bytes())) {
+                return Err(Fault::AmbiguousScope);
+            }
+            let unresolved = pinned.is_some()
+                || state.conflict.is_some()
+                || state.phase != Phase::Released
+                || !absent(&path.join("work"))?;
+            if let Some(b) = &state.binding
+                && b.ancestors != self.binding.ancestors
+            {
+                return Err(Fault::AmbiguousScope);
+            }
+            let same = state.plan == *input.plan().digest()
+                || state
+                    .binding
+                    .as_ref()
+                    .is_some_and(|b| b.output == self.binding.output);
+            if same
+                && unresolved
+                && let Some((level, expected)) =
+                    state.binding.as_ref().and_then(|b| b.prefix.as_ref())
+            {
+                let prefix = input
+                    .output()
+                    .ancestors()
+                    .nth(*level)
+                    .ok_or(Fault::AmbiguousScope)?;
+                if ancestry(prefix)? != *expected {
+                    return Err(Fault::AmbiguousScope);
+                }
+            }
+            // Old records had no output key. An unresolved legacy run in
+            // an ancestor cannot safely be excluded by plan hash alone.
+            if unresolved {
+                overlaps |= state
+                    .binding
+                    .as_ref()
+                    .is_none_or(|b| b.branch == self.binding.branch);
+                outstanding.push(state.run);
+            }
+            matched |= same || recover == Some(name);
+        }
+        // Once the requested output belongs to this scope every pending
+        // run in it must block reuse, even if its own output is different.
+        if matched || (overlaps && !outstanding.is_empty()) {
+            Ok(Some(outstanding))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn locate(
+        input: &Resolved,
+        nearest: &Path,
+        recover: Option<&str>,
+        report: &mut Report,
+    ) -> Result<Self> {
+        allowed(input, nearest)?;
+        let temp = Path::new("/tmp").symlink_metadata()?;
+        if !temp.is_dir() || temp.mode() & 0o1000 == 0 {
+            return Err(Fault::Directory);
+        }
+        let parents: Vec<_> = input.output().ancestors().enumerate().skip(1).collect();
+        let levels = parents
+            .iter()
+            .find(|(_, p)| *p == nearest)
+            .ok_or(Fault::Directory)?
+            .0;
+        let before = ancestry(nearest)?;
+        let mut held = Vec::new();
+        // Nonblocking locks, always from the filesystem root toward the leaf.
+        // Look for displaced scopes even along the still missing suffix.
+        for &(level, parent) in parents.iter().rev() {
+            if level >= levels && !absent(&parent.join(SCOPE))? {
+                report.evidence_parent_levels.push(level);
+                held.push(Scope::open(input, parent, level, false)?);
+            } else if !absent(&witness_path(parent))? {
+                report.evidence_parent_levels.push(level);
+                report.cleanup = Cleanup::Unverified;
+                return Err(Fault::AmbiguousScope);
+            }
+        }
+
+        let mut candidates = Vec::new();
+        let mut pending = Vec::new();
+        for (i, h) in held.iter().enumerate() {
+            if let Some(outstanding) = h.history(input, levels, recover, report)? {
+                candidates.push(i);
+                pending.extend(outstanding);
+            }
+        }
+        if candidates.len() > 1 || pending.len() > 1 {
+            report.cleanup = Cleanup::Unverified;
+            return Err(Fault::AmbiguousScope);
+        }
+        let selected = if let Some(&i) = candidates.first() {
+            i
+        } else if recover.is_some() {
+            return Err(Fault::Directory);
+        } else if let Some(i) = held.iter().position(|h| h.levels == levels) {
+            i
+        } else {
+            // Publish the directory before the last discovery pass. Concurrent
+            // creators must either see this lock or fail the prefix recheck.
+            if ancestry(nearest)? != before
+                || crate::local::check_paths(input).map_err(|_| Fault::Directory)? != nearest
+            {
+                return Err(Fault::Directory);
+            }
+            report.evidence_parent_levels.push(levels);
+            held.push(Scope::open(input, nearest, levels, true)?);
+            held.len() - 1
+        };
+        held.iter().try_for_each(Scope::validate)?;
+        let now = if recover.is_some() {
+            crate::local::recovery_parent(input)
+        } else {
+            crate::local::check_paths(input)
+        };
+        if ancestry(nearest)? != before || now.map_err(|_| Fault::Directory)? != nearest {
+            return Err(Fault::Directory);
+        }
+        for &(level, path) in &parents {
+            if level >= levels
+                && !absent(&path.join(SCOPE))?
+                && !held.iter().any(|h| h.levels == level)
+            {
+                return Err(Fault::AmbiguousScope);
+            }
+        }
+        report.evidence_parent_levels = vec![held[selected].levels];
+        if let Some(run) = pending.first()
+            && Some(run.as_str()) != recover
+        {
+            report.evidence = Some(Path::new(SCOPE).join(run));
+            report.run_id = Some(run.clone());
+            report.cleanup = Cleanup::Unverified;
+            return Err(Fault::PendingRecovery);
+        }
+        // Retain the exclusive lock on the unique relevant scope through the
+        // final synced record. Unrelated ancestors no longer need to be held.
+        let mut scope = held.swap_remove(selected);
+        if scope.parent() != nearest {
+            scope.binding.prefix = Some((levels, before));
+            scope.prefix = Some(nearest.to_owned());
+        }
+        Ok(scope)
+    }
+}

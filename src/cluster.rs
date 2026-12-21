@@ -29,6 +29,7 @@ type Result<T> = std::result::Result<T, Fault>;
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Fault {
     ActiveOwner,
+    AmbiguousScope,
     Cancelled,
     Deadline,
     Directory,
@@ -92,6 +93,7 @@ pub struct Report {
     pub passed: bool,
     run_id: Option<String>,
     evidence: Option<PathBuf>,
+    evidence_parent_levels: Vec<usize>,
     execution: Execution,
     error: Option<Fault>,
     cleanup: Cleanup,
@@ -110,8 +112,13 @@ pub struct Report {
 
 impl Report {
     pub fn summary(&self) -> String {
+        let location = match self.evidence_parent_levels.as_slice() {
+            [] => String::new(),
+            [level] => format!(" (ancestor {level} of output_root)"),
+            levels => format!(" (candidate ancestors of output_root {levels:?})"),
+        };
         format!(
-            "PostgreSQL {} provisioning · {:?} · {:?}\nCleanup {:?} · {:?}\nEvidence {} (relative to existing output parent)\nNo benchmark sample.",
+            "PostgreSQL {} provisioning · {:?} · {:?}\nCleanup {:?} · {:?}\nEvidence {}{location}\nNo benchmark sample.",
             self.backend,
             self.execution,
             self.error,
@@ -489,6 +496,7 @@ pub(crate) fn with_cluster(
         passed: false,
         run_id: None,
         evidence: None,
+        evidence_parent_levels: Vec::new(),
         execution: Execution::Succeeded,
         error: None,
         cleanup: if recover.is_some() {
@@ -508,7 +516,12 @@ pub(crate) fn with_cluster(
         previous_failures: vec![],
     };
     let result = (|| {
-        let parent = crate::local::check_paths(input).map_err(|_| Fault::Directory)?;
+        let parent = if recover.is_some() {
+            crate::local::recovery_parent(input)
+        } else {
+            crate::local::check_paths(input)
+        }
+        .map_err(|_| Fault::Directory)?;
         if recover.is_none() {
             if cancel.load(Ordering::Acquire) {
                 return Err(Fault::Cancelled);

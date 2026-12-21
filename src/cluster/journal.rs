@@ -1,7 +1,9 @@
 //! The private scope lock serializes acquisition and recovery. Each synced
 //! line commits one complete snapshot, chained to the preceding exact bytes.
 use super::*;
+mod scope;
 use process::Process;
+use scope::Scope;
 use std::{
     collections::BTreeMap,
     fs::{File, OpenOptions},
@@ -121,12 +123,14 @@ pub(super) struct State {
     pub conflict: Option<Conflict>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route: Option<FileId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    binding: Option<scope::Binding>,
     pub primary: Option<Fault>,
     pub failures: Vec<Failure>,
 }
 
 pub(super) struct Journal {
-    _lock: File,
+    scope_lock: Scope,
     file: File,
     chain: Digest256,
     pub root: PathBuf,
@@ -144,13 +148,34 @@ fn digest(state: &State) -> Result<Digest256> {
     ))
 }
 
+fn open_private(path: &Path, id: FileId) -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(path)?;
+    if FileId::from(&file.metadata()?) != id {
+        return Err(Fault::Directory);
+    }
+    Ok(file)
+}
+
+fn small_file(path: &Path, id: FileId) -> Result<Vec<u8>> {
+    let file = open_private(path, id)?;
+    let mut bytes = Vec::new();
+    file.take(4097).read_to_end(&mut bytes)?;
+    if bytes.len() > 4096 {
+        return Err(Fault::Directory);
+    }
+    Ok(bytes)
+}
+
 fn read(root: &Path, scope: FileId) -> Result<(State, Digest256)> {
     let dir = FileId::private(root, true)?;
     let path = root.join(LOG);
     let id = FileId::private(&path, false)?;
     let mut chain = Digest256::of(b"etl-pg-v1");
     let mut last = None;
-    let file = File::open(&path)?;
+    let file = open_private(&path, id)?;
     if file.metadata()?.len() > 64 * 1024 * 1024 {
         return Err(Fault::InterruptedJournal);
     }
@@ -174,7 +199,7 @@ fn read(root: &Path, scope: FileId) -> Result<(State, Digest256)> {
             || !root.ends_with(&state.run)
             || state.marker != FileId::private(&root.join(MARKER), false)?
             || state.token.len() != 64
-            || fs::read(root.join(MARKER))? != state.token.as_bytes()
+            || small_file(&root.join(MARKER), state.marker)? != state.token.as_bytes()
         {
             return Err(Fault::InterruptedJournal);
         }
@@ -204,81 +229,20 @@ impl Journal {
         recover: Option<&str>,
         report: &mut Report,
     ) -> Result<Self> {
-        let base = parent.join(SCOPE);
-        if input.bindir.as_ref().is_some_and(|p| {
-            p.ends_with("postgresql/18/bin")
-                && p.parent().is_some_and(|install| base.starts_with(install))
-        }) || base.starts_with(input.output())
-            || input.output().starts_with(&base)
-            || parent
-                .components()
-                .any(|c| c.as_os_str() == ".etl-performance-builds" || c.as_os_str() == SCOPE)
-            || [
-                Some(&input.checkout),
-                input.bindir.as_ref(),
-                input.extensions.as_ref(),
-            ]
-            .into_iter()
-            .flatten()
-            .any(|p| base.starts_with(p) || p.starts_with(&base))
-        {
-            return Err(Fault::Directory);
-        }
         if recover.is_some_and(|s| !valid_id(s)) {
             return Err(Fault::Identity);
         }
-        let new = !base.try_exists()?;
-        if new {
-            if recover.is_some() {
-                return Err(Fault::Directory);
+        let scope_lock = Scope::locate(input, parent, recover, report).inspect_err(|_| {
+            if !report.evidence_parent_levels.is_empty() {
+                report.cleanup = Cleanup::Unverified;
+                report.evidence.get_or_insert_with(|| PathBuf::from(SCOPE));
             }
-            mkdir(&base)?;
+        })?;
+        if recover.is_none() && scope_lock.parent() != parent {
+            report.storage.observe(free(scope_lock.parent()))?;
         }
-        let scope = FileId::private(&base, true)?;
-        let lock = File::open(&base)?;
-        lock.try_lock().map_err(|_| Fault::ActiveOwner)?;
-        if FileId::from(&lock.metadata()?) != scope || base.canonicalize()? != base {
-            return Err(Fault::Directory);
-        }
-        let index = base.join("scope");
-        let key = serde_json::to_vec(&(V1, scope, uid())).map_err(|_| Fault::Io)?;
-        if new {
-            create(&index, &key)?;
-            lock.sync_all()?;
-            File::open(parent)?.sync_all()?;
-        }
-        FileId::private(&index, false)?;
-        if fs::read(index)? != key {
-            return Err(Fault::Directory);
-        }
-        if recover.is_none() {
-            for entry in fs::read_dir(&base)? {
-                let path = entry?.path();
-                if path.ends_with("scope") {
-                    continue;
-                }
-                let (prior, _) = read(&path, scope).inspect_err(|_| {
-                    report.cleanup = Cleanup::Unverified;
-                    if let Some(id) = path
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .filter(|s| valid_id(s))
-                    {
-                        report.evidence = Some(Path::new(SCOPE).join(id));
-                        report.run_id = Some(id.into());
-                    }
-                })?;
-                if prior.conflict.is_some()
-                    || prior.phase != Phase::Released
-                    || !absent(&path.join("work"))?
-                {
-                    report.evidence = Some(Path::new(SCOPE).join(&prior.run));
-                    report.run_id = Some(prior.run);
-                    report.cleanup = Cleanup::Unverified;
-                    return Err(Fault::PendingRecovery);
-                }
-            }
-        }
+        let base = scope_lock.parent().join(SCOPE);
+        let scope = scope_lock.id();
         let run = match recover {
             Some(id) => id.to_owned(),
             None => random()?[..16].to_owned(),
@@ -304,7 +268,7 @@ impl Journal {
             let marker = create(&root.join(MARKER), token.as_bytes())?;
             let journal = create(&path, b"")?;
             File::open(&root)?.sync_all()?;
-            lock.sync_all()?;
+            scope_lock.sync()?;
             (
                 State {
                     version: V1,
@@ -331,6 +295,7 @@ impl Journal {
                     reference: None,
                     conflict: None,
                     route: None,
+                    binding: Some(scope_lock.binding()),
                     primary: None,
                     failures: vec![],
                 },
@@ -342,7 +307,7 @@ impl Journal {
             .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
             .open(path)?;
         let mut j = Self {
-            _lock: lock,
+            scope_lock,
             file,
             root,
             work,
@@ -352,6 +317,11 @@ impl Journal {
         j.validate()?;
         if recover.is_none() {
             j.record(Phase::Intent)?
+        }
+        if j.state.phase == Phase::Released {
+            j.scope_lock.unpin(&j.state.run)?;
+        } else {
+            j.scope_lock.pin(&j.state)?;
         }
         Ok(j)
     }
@@ -383,13 +353,14 @@ impl Journal {
 
     pub fn validate(&self) -> Result<()> {
         let s = &self.state;
+        self.scope_lock.validate()?;
         if self.root.canonicalize()? != self.root
             || FileId::private(self.root.parent().ok_or(Fault::Directory)?, true)? != s.scope
             || FileId::private(&self.root, true)? != s.root
             || FileId::private(&self.root.join(LOG), false)? != s.journal
             || FileId::from(&self.file.metadata()?) != s.journal
             || FileId::private(&self.root.join(MARKER), false)? != s.marker
-            || fs::read(self.root.join(MARKER))? != s.token.as_bytes()
+            || small_file(&self.root.join(MARKER), s.marker)? != s.token.as_bytes()
         {
             return Err(Fault::Directory);
         }
@@ -437,6 +408,9 @@ impl Journal {
         self.file.write_all(&line)?;
         self.file.sync_data()?;
         self.chain = Digest256::of(&line);
+        if phase == Phase::Released {
+            self.scope_lock.unpin(&self.state.run)?;
+        }
         Ok(())
     }
 

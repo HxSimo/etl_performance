@@ -45,7 +45,7 @@ enum Action {
     Cluster {
         #[command(flatten)]
         input: Input,
-        /// Reconcile an inactive run under this plan's output parent.
+        /// Reconcile an inactive run in the original ancestor scope.
         #[arg(long, value_name = "RUN_ID")]
         recover: Option<String>,
     },
@@ -252,7 +252,11 @@ fn execute(cli: Cli) -> Result<u8, Issue> {
         Action::Plan(i) => (i, false),
         Action::Doctor(i) => (i, true),
         Action::Cluster { input, recover } => {
-            let input = local::load_isolated(&input.path, input.overrides)?;
+            let input = if recover.is_some() {
+                local::load_recovery(&input.path, input.overrides)?
+            } else {
+                local::load_isolated(&input.path, input.overrides)?
+            };
             let cancel = cancellation("cluster")?;
             let report = cluster::check(&input, &cancel, recover.as_deref());
             write_output(
