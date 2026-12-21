@@ -2,6 +2,7 @@
 use etl_performance::{
     config::{Config, Overrides},
     environment::{Environment, Requirement},
+    measurement::{Formula, Measurement, Missing},
     outcome::Availability,
     plan::{Mode, Plan},
 };
@@ -739,6 +740,51 @@ fn paths_keep_the_configuration_base_and_normalize_only_real_directories() {
     assert_eq!(status(&lab.doctor(3), "git_checkout_marker"), "unavailable");
     assert!(!lab.path("new").exists());
     assert!(!lab.path("missing").exists());
+}
+
+#[test]
+fn output_disk_requires_positive_observed_bytes_after_round_trip() {
+    use Availability::{Available, Unavailable, Unknown};
+    use Measurement::{Approximate, Derived, NotApplicable, Observed};
+
+    let lab = Lab::new();
+    lab.native_tools();
+    let plan = lab.plan();
+    let mut report = lab.doctor(0);
+    let missing = Measurement::Unavailable {
+        reason: Missing::LostObservation,
+    };
+    let formula = Formula::SampledPeak;
+    for (bytes, status, passes) in [
+        (Observed { value: 1 }, Available, true),
+        (Observed { value: u64::MAX }, Available, true),
+        // Coherent failures, including a parent without write access.
+        (Observed { value: 0 }, Unavailable, false),
+        (Observed { value: 1 }, Unavailable, false),
+        (missing, Unknown, false),
+        // Unsupported claims of availability.
+        (Observed { value: 0 }, Available, false),
+        (missing, Available, false),
+        (NotApplicable, Available, false),
+        (Derived { value: 1, formula }, Available, false),
+        (Approximate { value: 1, formula }, Available, false),
+    ] {
+        report.output_available_disk_bytes = bytes;
+        report
+            .checks
+            .iter_mut()
+            .find(|c| c.name == "output_disk")
+            .unwrap()
+            .status = status;
+        let json = serde_json::to_vec(&report).unwrap();
+        let decoded: Environment = serde_json::from_slice(&json).unwrap();
+        assert_eq!(decoded, report);
+        assert_eq!(
+            decoded.required_checks_passed(&plan),
+            passes,
+            "{bytes:?}, {status:?}"
+        );
+    }
 }
 
 #[test]

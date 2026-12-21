@@ -3,7 +3,7 @@
 use crate::{
     V1,
     config::{Issue, Resolved},
-    environment::{Capability, Environment, Requirement, requirements},
+    environment::{Capability, Environment, Requirement, check_output_space, requirements},
     local::{check_paths, read_text},
     measurement::{Measurement, MemoryBytes, Missing},
     outcome::Availability::{self, *},
@@ -226,31 +226,24 @@ fn host(input: &Resolved, parent: &Path, checks: &mut Checks) -> Environment {
     let mem = fs::read_to_string("/proc/meminfo")
         .ok()
         .and_then(|s| memory(&s));
-    let disk = statvfs(parent)
-        .ok()
-        .and_then(|s| s.f_bavail.checked_mul(s.f_frsize));
+    let disk = reading(
+        statvfs(parent)
+            .ok()
+            .and_then(|s| s.f_bavail.checked_mul(s.f_frsize)),
+    );
     checks.push(if cfg!(target_os = "linux") {
         check("platform", Available, "Linux host.")
     } else {
         check("platform", Incompatible, "Select a Linux host.")
     });
-    checks.push(match disk {
-        None => check(
-            "output_disk",
-            Unknown,
-            "Cannot read free space on the output filesystem.",
-        ),
-        Some(0) => check(
-            "output_disk",
-            Unavailable,
-            "No available bytes. Choose another output_root.",
-        ),
-        Some(_) if access(parent, Access::WRITE_OK | Access::EXEC_OK).is_err() => check(
+    checks.push(match check_output_space(disk) {
+        Err((status, detail)) => check("output_disk", status, detail),
+        Ok(()) if access(parent, Access::WRITE_OK | Access::EXEC_OK).is_err() => check(
             "output_disk",
             Unavailable,
             "Choose a writable output parent.",
         ),
-        Some(_) => check(
+        Ok(()) => check(
             "output_disk",
             Available,
             "Free bytes on the nearest existing output parent. No writes tested.",
@@ -265,7 +258,7 @@ fn host(input: &Resolved, parent: &Path, checks: &mut Checks) -> Environment {
         architecture: env::consts::ARCH.into(),
         available_logical_cpus: reading(cpus),
         host_available_memory_bytes: reading(mem),
-        output_available_disk_bytes: reading(disk),
+        output_available_disk_bytes: disk,
         checks: Vec::new(),
     }
 }
@@ -335,6 +328,16 @@ pub fn inspect(input: &Resolved) -> Result<Environment, Issue> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_space_distinguishes_zero_from_unknown_before_access_checks() {
+        for (bytes, expected) in [(None, Unknown), (Some(0), Unavailable)] {
+            let (status, _) = check_output_space(reading(bytes)).unwrap_err();
+            assert_eq!(status, expected);
+        }
+        check_output_space(reading(Some(1))).unwrap();
+    }
+
     #[test]
     fn memory_requires_units_and_checked_conversion() {
         assert_eq!(memory("MemAvailable: 4 kB"), Some(MemoryBytes(4096)));

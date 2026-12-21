@@ -52,6 +52,15 @@ quantity!(
     Batches
 );
 
+impl Rows {
+    pub(crate) fn check_nonempty_batches(self, batches: Batches) -> Result<(), &'static str> {
+        if batches.0 > self.0 || (self.0 == 0) != (batches.0 == 0) {
+            return Err("Nonempty batch count contradicts the dispatched row count.");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WallNs(pub NonZeroU64);
 
@@ -177,15 +186,6 @@ impl Measurements {
         {
             return Err("Stock FinishedCopy cannot establish SyncDone or Ready.");
         }
-        let Measurement::Observed { value: timers } = self.native_timers else {
-            if mode == Mode::Stock && operational.value().is_some() {
-                return Err("Stock COPY requires both native timing fields.");
-            }
-            return Ok(());
-        };
-        if mode == Mode::Stock {
-            timers.check_components(windows)?;
-        }
         // Diagnostic clocks can be independent. An explicit native sum
         // still carries the same truncation and inter-timer gap in both modes.
         let uses_native_sum = matches!(
@@ -198,10 +198,18 @@ impl Measurements {
                 ..
             }
         );
-        if (mode == Mode::Stock || uses_native_sum)
-            && operational.value().is_some()
-            && operational != timers.operational_copy()
-        {
+        let requires_native =
+            uses_native_sum || (mode == Mode::Stock && operational.value().is_some());
+        let Measurement::Observed { value: timers } = self.native_timers else {
+            if requires_native {
+                return Err("The native COPY approximation requires both observed timing fields.");
+            }
+            return Ok(());
+        };
+        if mode == Mode::Stock {
+            timers.check_components(windows)?;
+        }
+        if requires_native && operational != timers.operational_copy() {
             return Err(
                 "Operational COPY disagrees with the rounded native startup plus wait approximation.",
             );
@@ -224,6 +232,30 @@ impl<T> Measurement<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nonempty_batches_match_dispatched_rows_independently_of_plan_size() {
+        for (rows, batches, valid) in [
+            (0, 0, true),
+            (0, 1, false),
+            (1, 0, false),
+            (1, 1, true),
+            (1, 2, false),
+            (1000, 0, false),
+            (1000, 1, true),
+            (1000, 500, true),
+            (1000, 1000, true),
+            (1000, 1001, false),
+            (u64::MAX, u64::MAX, true),
+        ] {
+            assert_eq!(
+                Rows(rows).check_nonempty_batches(Batches(batches)).is_ok(),
+                valid,
+                "{rows} rows, {batches} batches"
+            );
+        }
+    }
+
     #[test]
     fn zero_is_distinct_from_absent_and_under_resolved() {
         let no_data: Measurement<Rows> = Measurement::Unavailable {

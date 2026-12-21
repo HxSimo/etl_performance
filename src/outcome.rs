@@ -134,7 +134,8 @@ impl Validation {
     fn check_counts(
         &self,
         planned: Rows,
-        dispatched: Option<Measurement<Rows>>,
+        measurements: Option<&Measurements>,
+        observation: Observation,
     ) -> Result<(), &'static str> {
         if self.expected.value().is_some_and(|e| e.rows != planned) {
             return Err("Expected validation count does not match the dataset.");
@@ -145,7 +146,7 @@ impl Validation {
             return Err("Source truth passed despite a source row count mismatch.");
         }
         if self.dispatch_counts_and_input_agreement == Check::Passed {
-            let observed = match dispatched {
+            let observed = match measurements.map(|data| data.dispatched_rows) {
                 Some(Measurement::Observed { value }) => Some(value),
                 _ => None,
             };
@@ -156,6 +157,14 @@ impl Validation {
             }
             if observed.is_none() && self.outcome() == Check::Passed {
                 return Err("Successful validation requires an observed dispatch count.");
+            }
+            // The wrapper updates separate atomics. Partial snapshots can straddle a write.
+            if observation == Observation::Complete
+                && let Some(rows) = observed
+                && let Some(Measurement::Observed { value: batches }) =
+                    measurements.map(|data| data.nonempty_batches)
+            {
+                rows.check_nonempty_batches(batches)?;
             }
         }
         if let SinkValidation::Ducklake {
@@ -348,7 +357,8 @@ impl TrialResult {
         let measurements = self.measurements.value();
         self.validation.check_counts(
             Rows(u64::from(experiment.dataset.rows)),
-            measurements.map(|m| m.dispatched_rows),
+            measurements,
+            self.observation,
         )?;
         if let Some(data) = measurements {
             data.check_timers(experiment.mode)?;

@@ -360,6 +360,63 @@ fn dispatch_agreement_requires_consistent_counts() {
 }
 
 #[test]
+fn final_dispatch_requires_consistent_nonempty_batches() {
+    let plan = smoke(Mode::Stock);
+    for (batches, valid) in [
+        (1, true),
+        (500, true),
+        (1000, true),
+        (0, false),
+        (1001, false),
+    ] {
+        let mut r = result();
+        measurements(&mut r).nonempty_batches = Observed {
+            value: Batches(batches),
+        };
+        assert_eq!(r.validation.outcome(), Passed);
+        round_trip(&r);
+        assert_eq!(
+            r.check_contract(plan.plan()).is_ok(),
+            valid,
+            "{batches} batches"
+        );
+
+        r.validation.dispatch_counts_and_input_agreement = Incorrect;
+        r.check_contract(plan.plan()).unwrap();
+        assert_eq!(r.validation.outcome(), Incorrect);
+        round_trip(&r);
+    }
+}
+
+#[test]
+fn dispatch_preserves_partial_and_missing_counters() {
+    let plan = smoke(Mode::Stock);
+    let mut r = result();
+    measurements(&mut r).nonempty_batches = Approximate {
+        value: Batches(0),
+        formula: Formula::SampledPeak,
+    };
+    r.check_contract(plan.plan()).unwrap();
+    measurements(&mut r).nonempty_batches = Unavailable {
+        reason: Missing::LostObservation,
+    };
+    r.check_contract(plan.plan()).unwrap();
+    measurements(&mut r).dispatched_rows = Unavailable {
+        reason: Missing::LostObservation,
+    };
+    assert!(r.check_contract(plan.plan()).is_err());
+    r.validation.dispatch_counts_and_input_agreement = Incomplete;
+    r.check_contract(plan.plan()).unwrap();
+    round_trip(&r);
+
+    let mut partial = result();
+    partial.observation = Observation::Incomplete;
+    measurements(&mut partial).nonempty_batches = Observed { value: Batches(0) };
+    partial.check_contract(plan.plan()).unwrap();
+    round_trip(&partial);
+}
+
+#[test]
 fn a_failed_dispatch_check_cannot_hide_a_contradictory_source_pass() {
     let mut r = result();
     r.validation.dispatch_counts_and_input_agreement = Incorrect;
@@ -398,6 +455,12 @@ fn ducklake_readback_and_dispatch_are_separate_checks() {
     };
     r.check_contract(plan.plan()).unwrap();
     assert_eq!(r.validation.outcome(), Passed);
+    let mut impossible = r.clone();
+    measurements(&mut impossible).nonempty_batches = Observed {
+        value: Batches(1001),
+    };
+    round_trip(&impossible);
+    assert!(impossible.check_contract(plan.plan()).is_err());
     if let SinkValidation::Ducklake { readback, .. } = &mut r.validation.sink {
         *readback = evidence_with_rows(999);
     }
@@ -568,9 +631,7 @@ fn truncated_zero_and_overflow_do_not_wrap() {
     }
 }
 
-#[test]
-fn separate_diagnostic_clocks_do_not_have_to_match_stock_json() {
-    let plan = smoke(Mode::Diagnostic);
+fn diagnostic_result(plan: &Resolved) -> TrialResult {
     let mut r = result();
     r.plan_sha256 = plan.plan().digest().clone();
     r.treatment = Treatment::Diagnostic {
@@ -581,6 +642,13 @@ fn separate_diagnostic_clocks_do_not_have_to_match_stock_json() {
         },
         qualification: Qualification::Unassessed,
     };
+    r
+}
+
+#[test]
+fn separate_diagnostic_clocks_do_not_have_to_match_stock_json() {
+    let plan = smoke(Mode::Diagnostic);
+    let mut r = diagnostic_result(&plan);
     let windows = &mut measurements(&mut r).windows;
     windows.pipeline_startup_ns = observed_ns(3_000_001);
     windows.copy_wait_ns = observed_ns(4_000_001);
@@ -593,6 +661,78 @@ fn separate_diagnostic_clocks_do_not_have_to_match_stock_json() {
     for sum in [Approximate { value, formula }, Derived { value, formula }] {
         measurements(&mut r).windows.operational_copy_ns = sum;
         assert!(r.check_contract(plan.plan()).is_err(), "{sum:?}");
+    }
+}
+
+#[test]
+fn native_copy_sum_requires_observed_timers_in_both_modes() {
+    let formula = Formula::RoundedStartupPlusWait;
+    let value = WallNs::between(0, 5_000_000).unwrap();
+    let wrong = Approximate {
+        value: WallNs::between(0, 7_000_002).unwrap(),
+        formula,
+    };
+    for mode in [Mode::Stock, Mode::Diagnostic] {
+        let plan = smoke(mode);
+        let mut r = match mode {
+            Mode::Stock => result(),
+            Mode::Diagnostic => diagnostic_result(&plan),
+        };
+        let native = measurements(&mut r).native_timers;
+        let estimated = Approximate {
+            value: *native.value().unwrap(),
+            formula: Formula::SampledPeak,
+        };
+        let missing = Unavailable {
+            reason: Missing::LostObservation,
+        };
+        for (timers, operational, valid) in [
+            (native, Approximate { value, formula }, true),
+            (native, Derived { value, formula }, false),
+            (native, wrong, false),
+            (missing, observed_ns(7_000_002), mode == Mode::Diagnostic),
+            (missing, NotApplicable, true),
+            (missing, wrong, false),
+            (missing, Approximate { value, formula }, false),
+            (NotApplicable, Approximate { value, formula }, false),
+            (estimated, Approximate { value, formula }, false),
+            (missing, Derived { value, formula }, false),
+        ] {
+            measurements(&mut r).native_timers = timers;
+            measurements(&mut r).windows.operational_copy_ns = operational;
+            round_trip(&r);
+            assert_eq!(
+                r.check_contract(plan.plan()).is_ok(),
+                valid,
+                "{mode:?}, {timers:?}, {operational:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn unrepresentable_native_sums_cannot_support_a_duration() {
+    let plan = smoke(Mode::Diagnostic);
+    let mut r = diagnostic_result(&plan);
+    for (pipeline_start_ms, copy_wait_ms, reason) in [
+        (0, 0, Missing::InsufficientResolution),
+        (u64::MAX, 0, Missing::Overflow),
+        (u64::MAX, 1, Missing::Overflow),
+    ] {
+        let timers = StockTimers {
+            pipeline_start_ms,
+            copy_wait_ms,
+        };
+        let data = measurements(&mut r);
+        data.native_timers = Observed { value: timers };
+        data.windows.operational_copy_ns = Unavailable { reason };
+        r.check_contract(plan.plan()).unwrap();
+        round_trip(&r);
+        measurements(&mut r).windows.operational_copy_ns = Approximate {
+            value: WallNs::between(0, 1_000_000).unwrap(),
+            formula: Formula::RoundedStartupPlusWait,
+        };
+        assert!(r.check_contract(plan.plan()).is_err());
     }
 }
 

@@ -86,6 +86,23 @@ pub struct Environment {
     pub checks: Vec<Capability>,
 }
 
+// Positive free space is necessary. Parent access is checked separately by doctor.
+pub(crate) fn check_output_space(
+    bytes: Measurement<u64>,
+) -> Result<(), (Availability, &'static str)> {
+    match bytes {
+        Measurement::Observed { value: 0 } => Err((
+            Availability::Unavailable,
+            "No available bytes. Choose another output_root.",
+        )),
+        Measurement::Observed { .. } => Ok(()),
+        _ => Err((
+            Availability::Unknown,
+            "Cannot read free space on the output filesystem.",
+        )),
+    }
+}
+
 impl Environment {
     /// Validate local prerequisites after inspection or deserialization.
     /// No v1 plan has an empty set of required checks.
@@ -93,6 +110,7 @@ impl Environment {
         if self.checks.is_empty()
             || self.plan_sha256 != *plan.digest()
             || self.mode != plan.experiment().mode
+            || check_output_space(self.output_available_disk_bytes).is_err()
         {
             return false;
         }
