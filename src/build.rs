@@ -135,6 +135,7 @@ pub(crate) fn hash(value: &impl Serialize) -> Result<Digest256> {
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Inputs {
+    verification_policy: u32,
     schema_version: V1,
     source: Source,
     toolchain: Toolchain,
@@ -373,6 +374,7 @@ fn prepare_one(
     let (root, treatment) = diagnostic::prepare(mode, &source, &stock, run)?;
     let tools = tools::Tools::discover(settings.toolchain(), run)?;
     let inputs = Inputs {
+        verification_policy: 2,
         schema_version: V1,
         source,
         recipe,

@@ -17,6 +17,41 @@ use toml::Value;
 const PACKAGE: &str = "etl-benchmarks";
 const BENCH: &str = "crates/etl-benchmarks/Cargo.toml";
 const DRIVER: &str = "crates/etl-benchmarks/src/bin/table_copy.rs";
+const LIB: &str = "crates/etl-benchmarks/src/lib.rs";
+const REGISTRY: &str = "registry+https://github.com/rust-lang/crates.io-index";
+const ALLOCATOR_FEATURES: [&str; 2] = [
+    "background_threads_runtime_support",
+    "unprefixed_malloc_on_supported_platforms",
+];
+// 2f8ea8a4: Tokio entry and macro call, unconditional module exports, and
+// the entire macro (non-MSVC #[global_allocator] and Linux malloc_conf).
+// Review changes to these boundaries explicitly, independently of ETL logic.
+const DRIVER_SOURCES: &[(&str, &str)] = &[
+    (
+        DRIVER,
+        "d9d04508b5763a381a15696d795e23a1e2cd0a25a84efabd6da1ace72929e44d",
+    ),
+    (
+        LIB,
+        "831c3d8b170bac4767b0e63b7881eb1416a46691b6d41bc7344646ed3340a351",
+    ),
+    (
+        "crates/etl-benchmarks/src/allocator.rs",
+        "f92164a64284cc674a0944f73f7de4aa6c274edfb00e95753aa85fbfdf095edd",
+    ),
+];
+const ALLOCATOR_CRATES: &[(&str, &str, &str)] = &[
+    (
+        "tikv-jemallocator",
+        "0.6.1",
+        "0359b4327f954e0567e69fb191cf1436617748813819c94b8cd4a431422d053a",
+    ),
+    (
+        "tikv-jemalloc-sys",
+        "0.6.1+5.3.0-1-ge13ca993e8ccb9ba9847cc330696e02839f328f7",
+        "cd8aa5b2ab86a2cefa406d889139c162cbb230092f7d1d7cbc1716405d852a3b",
+    ),
+];
 const DUCKDB: &str = "1.20001.0";
 const FLAGS: &[&str] = &[
     "build",
@@ -37,7 +72,7 @@ const FLAGS: &[&str] = &[
 pub(super) struct Recipe {
     args: Vec<String>,
     release: BTreeMap<String, String>,
-    allocator: String,
+    allocator_source: String,
     environment: BTreeMap<String, String>,
     patches: BTreeMap<String, String>,
     locked: Vec<Package>,
@@ -199,7 +234,7 @@ pub(super) fn inspect(root: &Path, pin: &str) -> Result<Recipe> {
         ));
     }
     let release = at(&ws, "profile.release").and_then(Value::as_table);
-    if !release.is_some_and(|t| t.len() == 3)
+    if release.is_none_or(|t| t.len() != 3)
         || string(&ws, "profile.release.lto") != Some("thin")
         || at(&ws, "profile.release.opt-level").and_then(Value::as_integer) != Some(3)
         || at(&ws, "profile.release.codegen-units").and_then(Value::as_integer) != Some(16)
@@ -236,20 +271,12 @@ pub(super) fn inspect(root: &Path, pin: &str) -> Result<Recipe> {
             "DuckDB engine 2.0.1 and the local extension requirements disagree.",
         ));
     }
-    let driver = read(root, DRIVER)?;
-    if super::diagnostic::has_probes(root)? {
-        return Err(Error::unsupported(
-            "The input already contains laboratory probes. Select unmodified source.",
-        ));
-    }
-    if !driver.contains("replicator_allocator!()")
-        || !driver.contains("table_copy::main()")
-        || !read(root, "crates/etl-benchmarks/src/allocator.rs")?
-            .contains("tikv_jemallocator::Jemalloc")
-    {
-        return Err(Error::unsupported(
-            "Unsupported table_copy entry point or allocator.",
-        ));
+    for &(path, expected) in DRIVER_SOURCES {
+        if Digest256::of(read(root, path)?.as_bytes()).hex() != expected {
+            return Err(Error::unsupported(&format!(
+                "Unrecognized driver or allocator source in {path}."
+            )));
+        }
     }
     if !read(root, "crates/etl-benchmarks/src/table_copy.rs")?
         .contains("TableStateType::FinishedCopy")
@@ -262,6 +289,19 @@ pub(super) fn inspect(root: &Path, pin: &str) -> Result<Recipe> {
     }
     validate_paths(root, root, &ws)?;
     let locked = locked(root)?;
+    for &(name, version, checksum) in ALLOCATOR_CRATES {
+        let mut entries = locked.iter().filter(|p| p.name == name);
+        if !entries.next().is_some_and(|p| {
+            p.version == version
+                && p.source_sha256 == Some(Digest256::of(REGISTRY.as_bytes()))
+                && p.checksum.as_ref().map(Digest256::hex) == Some(checksum)
+        }) || entries.next().is_some()
+        {
+            return Err(Error::unsupported(
+                "Expected the audited crates.io jemalloc packages in Cargo.lock.",
+            ));
+        }
+    }
     for name in ["duckdb", "libduckdb-sys"] {
         if !locked.iter().any(|p| p.name == name && p.version == DUCKDB) {
             return Err(Error::unsupported(
@@ -331,7 +371,8 @@ pub(super) fn inspect(root: &Path, pin: &str) -> Result<Recipe> {
             ("PATH", "<private-root>/bin:/usr/bin:/bin"),
             ("LC_ALL", "C"),
         ]),
-        allocator: "tikv-jemallocator".into(),
+        allocator_source:
+            "replicator_allocator! / tikv-jemallocator / Linux malloc_conf (2f8ea8a4)".into(),
         locked,
         patches,
     })
@@ -349,9 +390,46 @@ struct Member {
     version: String,
     manifest_path: PathBuf,
     targets: Vec<Target>,
+    dependencies: Vec<Dependency>,
     edition: String,
     rust_version: Option<String>,
 }
+#[derive(Deserialize)]
+struct Dependency {
+    name: String,
+    rename: Option<String>,
+    source: Option<String>,
+    kind: Option<String>,
+    target: Option<String>,
+    optional: bool,
+    uses_default_features: bool,
+    features: BTreeSet<String>,
+}
+
+fn allocator_features(features: &BTreeSet<String>) -> bool {
+    features.len() == ALLOCATOR_FEATURES.len()
+        && ALLOCATOR_FEATURES.iter().all(|&f| features.contains(f))
+}
+
+// Cargo expands workspace inheritance and target selectors in metadata.
+// Reject aliases and competing bindings for the macro's absolute crate path.
+fn allocator_dependency(member: &Member) -> bool {
+    let mut bindings = member
+        .dependencies
+        .iter()
+        .filter(|d| d.rename.as_ref().unwrap_or(&d.name).replace('-', "_") == "tikv_jemallocator");
+    bindings.next().is_some_and(|d| {
+        d.name == "tikv-jemallocator"
+            && d.rename.is_none()
+            && d.source.as_deref() == Some(REGISTRY)
+            && d.kind.is_none()
+            && !d.optional
+            && !d.uses_default_features
+            && d.target.as_deref() == Some(r#"cfg(not(target_env = "msvc"))"#)
+            && allocator_features(&d.features)
+    }) && bindings.next().is_none()
+}
+
 #[derive(Deserialize)]
 struct Target {
     name: String,
@@ -377,7 +455,7 @@ fn workspace(root: &Path, tools: &Tools<'_>, run: &Supervisor<'_>) -> Result<Met
     )?;
     let error = || {
         Error::unsupported(
-            "Expected the ETL workspace and table_copy binary target at their committed paths.",
+            "Expected the ETL workspace, audited allocator dependency, library and table_copy targets.",
         )
     };
     let info: Metadata = serde_json::from_str(&raw).map_err(|_| error())?;
@@ -385,6 +463,10 @@ fn workspace(root: &Path, tools: &Tools<'_>, run: &Supervisor<'_>) -> Result<Met
         || !info.packages.iter().any(|p| {
             p.name == PACKAGE
                 && p.manifest_path == root.join(BENCH)
+                && allocator_dependency(p)
+                && p.targets.iter().any(|t| {
+                    t.name == "etl_benchmarks" && t.kind == ["lib"] && t.src_path == root.join(LIB)
+                })
                 && p.targets.iter().any(|t| {
                     t.name == "table_copy" && t.kind == ["bin"] && t.src_path == root.join(DRIVER)
                 })
@@ -449,12 +531,23 @@ impl Compilation {
                     && features.iter().all(|&f| u.features.contains(f))
             })
         };
+        let library = |package: &str, target: &str, features: fn(&BTreeSet<String>) -> bool| {
+            let mut libs = self
+                .units
+                .iter()
+                .filter(|u| recipe.locked[u.lock_index].name == package && u.kind == ["lib"]);
+            libs.next()
+                .is_some_and(|u| u.target == target && features(&u.features))
+                && libs.next().is_none()
+        };
         has(PACKAGE, &["ducklake"])
+            && library(PACKAGE, "etl_benchmarks", |f| f.contains("ducklake"))
+            && library("tikv-jemallocator", "tikv_jemallocator", allocator_features)
+            && library("tikv-jemalloc-sys", "tikv_jemalloc_sys", allocator_features)
             && has("etl-destinations", &["ducklake"])
             && has("etl", &["test-utils", "benchmarking", "tls-rustls-ring"])
             && has("duckdb", &["bundled", "json", "parquet", "appender-arrow"])
             && has("libduckdb-sys", &["bundled"])
-            && has("tikv-jemallocator", &[])
             && recipe.patches.keys().all(|name| has(name, &[]))
     }
 }
@@ -547,6 +640,13 @@ fn evidence(
                 let target = msg.target.ok_or_else(invalid)?;
                 let profile = msg.profile.ok_or_else(invalid)?;
                 let features = msg.features.ok_or_else(invalid)?;
+                if recipe.locked[index].name == PACKAGE
+                    && target.kind == ["lib"]
+                    && (path != meta.workspace_root.join(BENCH)
+                        || target.src_path != meta.workspace_root.join(LIB))
+                {
+                    return Err(invalid());
+                }
                 if target.kind == ["bin"] && msg.executable.is_none() {
                     return Err(invalid());
                 }

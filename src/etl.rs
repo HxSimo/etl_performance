@@ -11,7 +11,11 @@ use crate::{
     revision::{Source, digest_file},
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, env, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env,
+    path::Path,
+};
 
 pub(crate) const BOUNDARIES: &[(&str, &str, &str)] = &[
     (
@@ -105,6 +109,9 @@ enum Boundary {
 #[serde(deny_unknown_fields)]
 pub struct Compatibility {
     pub status: String,
+    allocator_evidence: String,
+    treatment_evidence: String,
+    required_destination_values: Vec<String>,
     options: Vec<String>,
     duckdb_engine: String,
     required_extensions: Vec<String>,
@@ -132,6 +139,13 @@ pub(crate) fn compatibility(source: &Source, mode: Mode) -> Compatibility {
         .all(|s| *s != Boundary::Unrecognized);
     Compatibility {
         status: "release_and_help_verified".into(),
+        allocator_evidence: "audited Linux jemalloc selection and compiled dependencies".into(),
+        treatment_evidence: match mode {
+            Mode::Stock => "no recognized lab probes",
+            Mode::Diagnostic => "verified lab patch postimages",
+        }
+        .into(),
+        required_destination_values: DESTINATIONS.map(str::to_owned).into(),
         duckdb_engine: "2.0.1".into(),
         options: OPTIONS.iter().map(|s| s.to_string()).collect(),
         required_extensions: EXTENSIONS.map(|(name, _)| name.to_owned()).into(),
@@ -146,6 +160,7 @@ pub(crate) fn compatibility(source: &Source, mode: Mode) -> Compatibility {
         },
         diagnostic_boundaries,
         unverified: [
+            "allocator_runtime",
             "postgres",
             "ducklake_runtime",
             "extension_loading",
@@ -160,6 +175,148 @@ pub(crate) fn compatibility(source: &Source, mode: Mode) -> Compatibility {
         .map(str::to_owned)
         .into(),
     }
+}
+
+const DESTINATIONS: [&str; 2] = ["null", "ducklake"];
+
+fn section<'a>(help: &'a str, heading: &str) -> Option<Vec<&'a str>> {
+    let mut headers = help
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| l.trim() == heading);
+    let (index, _) = headers.next()?;
+    if headers.next().is_some() {
+        return None;
+    }
+    Some(
+        help.lines()
+            .skip(index + 1)
+            .filter(|l| !l.trim().is_empty())
+            .take_while(|l| l.starts_with(char::is_whitespace))
+            .collect(),
+    )
+}
+
+// Short Clap help ends the description with a bracketed CSV. Long help
+// for documented ValueEnum variants uses one bullet per name, followed by
+// optional prose. Accept one representation, never merge separate lists.
+fn destination_values(block: &[&str]) -> bool {
+    let mut names = BTreeSet::new();
+    let mut insert = |s: &str| {
+        let name = s.trim();
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+            && names.insert(name.to_owned())
+    };
+    let normalize = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let is_default =
+        |s: &str| s.starts_with("[default: ") && s.ends_with(']') && s.matches('[').count() == 1;
+    if let Some(i) = block
+        .iter()
+        .position(|l| normalize(l).eq_ignore_ascii_case("possible values:"))
+    {
+        if block[..i]
+            .iter()
+            .any(|l| l.contains([':', '[']) && !is_default(l.trim()))
+        {
+            return false;
+        }
+        let mut bullets = &block[i + 1..];
+        if bullets.last().is_some_and(|l| is_default(l.trim())) {
+            bullets = &bullets[..bullets.len() - 1];
+        }
+        let mut column = None;
+        for line in bullets {
+            let text = line.trim_start();
+            let indent = line.len() - text.len();
+            if column.is_some_and(|c| indent > c)
+                && !text.starts_with(['-', '['])
+                && !text.contains(':')
+            {
+                continue; // wrapped value description
+            }
+            let Some(rest) = text
+                .strip_prefix('-')
+                .and_then(|s| s.strip_prefix(char::is_whitespace))
+            else {
+                return false;
+            };
+            let name = match rest.split_once(':') {
+                Some((_, desc)) if desc.trim().is_empty() => return false,
+                Some((name, _)) => name,
+                None => rest,
+            };
+            if *column.get_or_insert(indent) != indent || !insert(name) {
+                return false;
+            }
+        }
+    } else {
+        let joined = normalize(&block.join(" "));
+        let Some((prefix, csv)) = joined.split_once("[possible values:") else {
+            return false;
+        };
+        let Some(csv) = csv.strip_suffix(']') else {
+            return false;
+        };
+        // A description and optional default can precede the list. Reject
+        // labeled prose (examples and warnings) and competing metadata.
+        let (description, metadata) = prefix.split_at(prefix.find('[').unwrap_or(prefix.len()));
+        if description.contains(':')
+            || !metadata.is_empty() && !is_default(metadata.trim())
+            || !csv.split(',').all(&mut insert)
+        {
+            return false;
+        }
+    }
+    DESTINATIONS.iter().all(|&d| names.contains(d))
+}
+
+fn valid_run_help(help: &str) -> bool {
+    let mut usages = help.lines().filter(|l| l.starts_with("Usage:"));
+    if !help.ends_with('\n')
+        || !usages
+            .next()
+            .is_some_and(|l| l.starts_with("Usage: table_copy run "))
+        || usages.next().is_some()
+    {
+        return false;
+    }
+    let Some(lines) = section(help, "Options:") else {
+        return false;
+    };
+    // Clap aligns the long names. A more deeply indented spelling may be
+    // part of another option's description or example.
+    let mut column = None;
+    let mut required = OPTIONS.iter().copied().collect::<BTreeSet<_>>();
+    for (i, line) in lines.iter().enumerate() {
+        let mut words = line.split_whitespace();
+        let Some(name) = words.next() else { continue };
+        if !OPTIONS.contains(&name) {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        if *column.get_or_insert(indent) != indent
+            || !required.remove(name)
+            || !words
+                .next()
+                .is_some_and(|s| s.len() > 2 && s.starts_with('<') && s.ends_with('>'))
+        {
+            return false;
+        }
+        if name == "--destination" {
+            let mut block = vec![line.split_once('>').unwrap().1];
+            block.extend(lines[i + 1..].iter().copied().take_while(|l| {
+                let t = l.trim_start();
+                !matches!(t.as_bytes(), [b'-', b'-' | b'a'..=b'z' | b'A'..=b'Z', ..])
+            }));
+            if !destination_values(&block) {
+                return false;
+            }
+        }
+    }
+    required.is_empty()
 }
 
 pub(crate) fn verify_help(exe: &Path, run: &Supervisor<'_>) -> Result<()> {
@@ -177,10 +334,11 @@ pub(crate) fn verify_help(exe: &Path, run: &Supervisor<'_>) -> Result<()> {
         )
     };
     let top = help(&["--help"])?;
-    if !top
-        .lines()
-        .any(|l| l.split_whitespace().next() == Some("run"))
-    {
+    if !section(&top, "Commands:").is_some_and(|lines| {
+        lines
+            .iter()
+            .any(|l| l.split_whitespace().next() == Some("run"))
+    }) {
         return Err(Error::new(
             Kind::IncompatibleExecutable,
             "Expected a table_copy run subcommand.",
@@ -188,36 +346,11 @@ pub(crate) fn verify_help(exe: &Path, run: &Supervisor<'_>) -> Result<()> {
     }
     // Clap's help subcommand inspects the nested parser without invoking run.
     let nested = help(&["help", "run"])?;
-    if !nested
-        .lines()
-        .any(|l| l.starts_with("Usage: table_copy run "))
-    {
+    if !valid_run_help(&nested) {
         return Err(Error::new(
             Kind::IncompatibleExecutable,
-            "Unexpected table_copy run command layout.",
+            "Expected complete table_copy run options with null and ducklake destination values.",
         ));
-    }
-    for sink in ["null", "ducklake"] {
-        if !nested
-            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
-            .any(|word| word == sink)
-        {
-            return Err(Error::new(
-                Kind::IncompatibleExecutable,
-                format!("Required destination {sink} missing from help."),
-            ));
-        }
-    }
-    for option in OPTIONS {
-        if !nested
-            .lines()
-            .any(|line| line.split_ascii_whitespace().next() == Some(*option))
-        {
-            return Err(Error::new(
-                Kind::IncompatibleExecutable,
-                format!("Required table_copy option {option} missing."),
-            ));
-        }
     }
     Ok(())
 }
@@ -316,5 +449,62 @@ pub(crate) fn extensions(root: Option<&Path>) -> Extensions {
         expected_engine: "2.0.1".into(),
         platform: platform.into(),
         files,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn destination_values_are_scoped_complete_and_exact() {
+        use super::{OPTIONS, valid_run_help};
+        let help = |values: &str| {
+            let mut text = format!(
+                "Usage: table_copy run [OPTIONS]\n\nOptions:\n  --destination <DESTINATION> {values}\n"
+            );
+            for name in &OPTIONS[1..] {
+                text.push_str(&format!("  {name} <ARG>\n"));
+            }
+            text
+        };
+        for bad in [
+            "[possible values: null, csv]\n  -d, --other <X> [possible values: ducklake]",
+            "\n      Examples\n          --destination <DESTINATION> [possible values: null, ducklake]",
+            "[possible values: null, csv]\n  --other <X> [possible values: ducklake]",
+            "[possible values: ducklake, nullish] null",
+            "[possible values: null, my-ducklake] ducklake",
+            "[possible values: null, ducklake_test] ducklake",
+            "[possible values: null, ducklake",
+            "[possible values: null, ducklake,]",
+            "[possible values: null, ducklake]\n      [possible values: csv]",
+            "[possible values: null, csv]\n  --destination <DESTINATION> [possible values: null, ducklake]",
+            "\n      Possible values:\n      - null: ducklake is disabled",
+            "\n      Possible values:\n      - null: ok\n      - ducklake: ok\n      -",
+            "\n      Examples:\n      [possible values: null, ducklake]",
+            "\n      Warning: [possible values: null, ducklake]",
+        ] {
+            assert!(!valid_run_help(&help(bad)), "{bad}");
+        }
+        let complete = help("[possible values: null, ducklake]");
+        assert!(!valid_run_help(complete.trim_end()));
+        assert!(!valid_run_help(&complete.replace(
+            "  --destination",
+            "  --other <X>\n      Example:\n          --destination"
+        )));
+        assert!(!valid_run_help(
+            &complete.replace("  --destination", "  --destination-new")
+        ));
+        assert!(!valid_run_help(&format!(
+            "{complete}\nOptions:\n  --destination <X> [possible values: csv]\n"
+        )));
+        for good in [
+            "Destination type to use [default: null] [possible values: null, ducklake]",
+            "\n      [possible   values: \n        null, ducklake]",
+            "[possible values: csv, null, ducklake]",
+            "\n      [possible values: null,\n          ducklake, snowflake]",
+            "\n      Destination type to use\n\n      Possible values:\n      - null:       Use a null destination\n      - bigquery:   Use BigQuery\n      - ducklake:   Use DuckLake\n      - snowflake:  Use Snowflake\n\n      [default: null]",
+            "\n      Possible values:\n        - ducklake\n        - null",
+        ] {
+            assert!(valid_run_help(&help(good)), "{good}");
+        }
     }
 }

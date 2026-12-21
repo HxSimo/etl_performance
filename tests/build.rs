@@ -1,5 +1,5 @@
-//! Offline laboratory tests. The tool probes are synthetic. One test delegates
-//! the actual locked compile to the installed Cargo and rustc on a tiny workspace.
+//! Offline fixtures use actual Cargo metadata and synthetic tool and artifact
+//! messages. Two opt-in tests also exercise real pinned tools or an ETL export.
 use etl_performance::Digest256;
 use serde_json::{Value, json};
 use std::{
@@ -15,6 +15,69 @@ use tempfile::{TempDir, tempdir};
 
 const BIN: &str = env!("CARGO_BIN_EXE_etl-performance");
 const DRIVER: &str = "crates/etl-benchmarks/src/bin/table_copy.rs";
+// Audited 2f8ea8a4. Keep these small source boundaries byte-exact.
+const ENTRY: &str = r#"etl_benchmarks::replicator_allocator!();
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    etl_benchmarks::table_copy::main().await
+}
+"#;
+const LIB: &str = r#"pub mod allocator;
+pub mod common;
+pub mod hot_paths;
+#[cfg(feature = "lock-contention")]
+pub mod lock_contention;
+#[cfg(feature = "snowflake")]
+pub mod snowflake_encoder;
+pub mod table_copy;
+pub mod table_streaming;
+"#;
+const ALLOCATOR: &str = r#"//! Global allocator setup shared by the end-to-end benchmark binaries.
+
+/// Installs jemalloc as the global allocator with the replicator's tuning.
+///
+/// Call it once at the top of a benchmark binary so the benchmark allocates
+/// the way `etl-replicator` does. Jemalloc reads its options from a
+/// `malloc_conf` symbol in the final binary, so the items are emitted there
+/// instead of living in this library. The option string must match
+/// `crates/etl-replicator/src/main.rs`, where each option is explained.
+#[macro_export]
+macro_rules! replicator_allocator {
+    () => {
+        /// Jemalloc, as the replicator uses.
+        #[cfg(not(target_env = "msvc"))]
+        #[global_allocator]
+        static GLOBAL: ::tikv_jemallocator::Jemalloc = ::tikv_jemallocator::Jemalloc;
+
+        /// The replicator's jemalloc options.
+        #[cfg(all(target_os = "linux", not(target_env = "msvc")))]
+        #[unsafe(export_name = "malloc_conf")]
+        static MALLOC_CONF: &[u8] = b"narenas:8,background_thread:true,metadata_thp:auto,dirty_decay_ms:10000,muzzy_decay_ms:10000,tcache_max:8192,abort_conf:true\0";
+
+        /// The replicator's jemalloc options, under the prefixed symbol macOS
+        /// uses.
+        #[cfg(all(target_os = "macos", not(target_env = "msvc")))]
+        #[unsafe(export_name = "_rjem_malloc_conf")]
+        static MALLOC_CONF: &[u8] = b"narenas:8,background_thread:true,metadata_thp:auto,dirty_decay_ms:10000,muzzy_decay_ms:10000,tcache_max:8192,abort_conf:true\0";
+    };
+}
+"#;
+const ALLOC_PATH: &str = "crates/etl-benchmarks/src/allocator.rs";
+const LIB_PATH: &str = "crates/etl-benchmarks/src/lib.rs";
+const REGISTRY: &str = "registry+https://github.com/rust-lang/crates.io-index";
+const JEMALLOC: &[(&str, &str, &str)] = &[
+    (
+        "tikv-jemallocator",
+        "0.6.1",
+        "0359b4327f954e0567e69fb191cf1436617748813819c94b8cd4a431422d053a",
+    ),
+    (
+        "tikv-jemalloc-sys",
+        "0.6.1+5.3.0-1-ge13ca993e8ccb9ba9847cc330696e02839f328f7",
+        "cd8aa5b2ab86a2cefa406d889139c162cbb230092f7d1d7cbc1716405d852a3b",
+    ),
+];
 const CACHE: &str = ".etl-performance-builds";
 const SECRET: &str = "must_not_survive_769";
 const ROOT: &str = r#"[workspace]
@@ -24,6 +87,7 @@ resolver = "3"
 edition = "2024"
 rust-version = "1.95.0"
 [workspace.dependencies]
+tikv-jemallocator = { version = "0.6.1", default-features = false, features = ["background_threads_runtime_support", "unprefixed_malloc_on_supported_platforms"] }
 duckdb = { path = "crates/duckdb", version = "=1.20001.0" }
 [profile.release]
 opt-level = 3
@@ -31,6 +95,8 @@ lto = "thin"
 codegen-units = 16
 "#;
 const HELP: &str = "Usage: table_copy run [OPTIONS]
+
+Options:
   --destination <DESTINATION> [possible values: null, ducklake]
   --publication-name <NAME>
   --table-ids <IDS>
@@ -55,7 +121,6 @@ const CRATES: &[(&str, &str, &[&str])] = &[
         &["appender-arrow", "bundled", "json", "parquet"],
     ),
     ("libduckdb-sys", "1.20001.0", &["bundled"]),
-    ("tikv-jemallocator", "0.1.0", &[]),
 ];
 fn write(path: &Path, bytes: impl AsRef<[u8]>) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -198,7 +263,8 @@ mkdir -p "$CARGO_TARGET_DIR/release"
 cat > "$CARGO_TARGET_DIR/release/table_copy" <<'DRIVER'
 #!/bin/sh
 case "$*" in
-'--help') echo '  run  Start' ;;
+'--help') echo 'Commands:
+  run  Start' ;;
 'help run') echo '{HELP}' ;;
 *) exit 12 ;;
 esac
@@ -217,6 +283,23 @@ cat <<MESSAGES
                     "src_path":if bin {format!("$PWD/{DRIVER}")}else{format!("$PWD/crates/{name}/src/lib.rs")}},
                 "profile":{"opt_level":"3","debug_assertions":false,"overflow_checks":false,"test":false},
                 "features":features,"executable":bin.then_some("$CARGO_TARGET_DIR/release/table_copy")
+            });
+            script.push_str(&format!("{unit}\n"));
+            if bin {
+                let mut lib = unit;
+                lib["target"] = json!({"kind":["lib"], "name":"etl_benchmarks", "src_path":format!("$PWD/{LIB_PATH}")});
+                lib["executable"] = Value::Null;
+                script.push_str(&format!("{lib}\n"));
+            }
+        }
+        for &(name, version, _) in JEMALLOC {
+            let unit = json!({
+                "reason":"compiler-artifact",
+                "package_id":format!("{REGISTRY}#{name}@{version}"),
+                "manifest_path":format!("$CARGO_HOME/registry/{name}/Cargo.toml"),
+                "target":{"name":name.replace('-', "_"),"kind":["lib"], "src_path":format!("$CARGO_HOME/registry/{name}/src/lib.rs")},
+                "profile":{"opt_level":"3","debug_assertions":false,"overflow_checks":false,"test":false},
+                "features":["background_threads_runtime_support","unprefixed_malloc_on_supported_platforms"]
             });
             script.push_str(&format!("{unit}\n"));
         }
@@ -238,7 +321,10 @@ ducklake=["dep:etl-destinations","etl-destinations/ducklake"]
 [dependencies]
 etl={path="../etl",features=["benchmarking","test-utils","tls-rustls-ring"]}
 etl-destinations={path="../etl-destinations",optional=true}
-tikv-jemallocator={path="../tikv-jemallocator"}
+anyhow="1"
+tokio={version="1",features=["rt-multi-thread","macros"]}
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemallocator={workspace=true}
 "#
                 }
                 "etl" => "[features]\nbenchmarking=[]\ntest-utils=[]\ntls-rustls-ring=[]",
@@ -265,49 +351,51 @@ libduckdb-sys={path="../libduckdb-sys"}
             lab.put(&format!("crates/{name}/Cargo.toml"),&format!("[package]\nname='{name}'\nversion='{version}'\nedition.workspace=true\nrust-version.workspace=true\n{config}\n"));
             lab.put(&format!("crates/{name}/src/lib.rs"), "// fixture\n");
         }
-        lab.put(
-            "crates/etl-benchmarks/src/allocator.rs",
-            "// tikv_jemallocator::Jemalloc",
-        );
+        lab.put(DRIVER, ENTRY);
+        lab.put(LIB_PATH, LIB);
+        lab.put(ALLOC_PATH, ALLOCATOR);
+        for module in ["hot_paths", "table_streaming"] {
+            lab.put(&format!("crates/etl-benchmarks/src/{module}.rs"), "");
+        }
         lab.put(
             "crates/etl-benchmarks/src/common.rs",
-            "// DuckLakeDestination::builder",
-        );
-        lab.put(
-            "crates/etl-benchmarks/src/table_copy.rs",
-            "// TableStateType::FinishedCopy",
+            "struct DuckLakeDestination; impl DuckLakeDestination { fn builder() {} } pub fn init() { DuckLakeDestination::builder(); }",
         );
         lab.put(
             "crates/etl-destinations/src/ducklake/config.rs",
             r#"const DUCKDB_EXTENSION_VERSION: &str = "2.0.1";
-// "icu.duckdb_extension" "ducklake.duckdb_extension" "postgres_scanner.duckdb_extension"
+const EXTENSIONS: [&str; 3] = ["icu.duckdb_extension", "ducklake.duckdb_extension", "postgres_scanner.duckdb_extension"];
 "#,
         );
         lab.put(
-            DRIVER,
+            "crates/etl-benchmarks/src/table_copy.rs",
             &format!(
-                r#"// replicator_allocator!() table_copy::main()
-#[cfg(any(debug_assertions, bad, not(feature="ducklake")))]
+                r#"#[cfg(any(debug_assertions, bad, not(feature="ducklake")))]
 compile_error!("wrong release settings");
-fn main() {{
+enum TableStateType {{ FinishedCopy }}
+pub async fn main() -> anyhow::Result<()> {{
+    let _ = TableStateType::FinishedCopy;
     match std::env::args().skip(1).collect::<Vec<_>>().join(" ").as_str() {{
-        "--help" => println!("  run  Start"),
+        "--help" => println!("Commands:\n  run  Start"),
         "help run" => println!("{HELP}"),
         _ => std::process::exit(11),
     }}
+    Ok(())
 }}"#
             ),
         );
-        let out = Command::new(tool("cargo"))
-            .current_dir(lab.repo(""))
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("RUSTC", tool("rustc"))
-            .env("HOME", lab.path("home"))
-            .args(["generate-lockfile", "--offline"])
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{out:?}");
+        // Synthetic artifact messages use matching package IDs. The release
+        // test below lets actual Cargo resolve and lock the complete graph.
+        let mut lock = String::from("version = 4\n");
+        for (name, version, _) in CRATES {
+            lock += &format!("[[package]]\nname='{name}'\nversion='{version}'\n");
+        }
+        for (name, version, checksum) in JEMALLOC {
+            lock += &format!(
+                "[[package]]\nname='{name}'\nversion='{version}'\nsource='{REGISTRY}'\nchecksum='{checksum}'\n"
+            );
+        }
+        lab.put("Cargo.lock", &lock);
         lab.git(&["init", "--template=", "-b", "main"]);
         lab.commit();
         lab.script(
@@ -327,9 +415,38 @@ fn check(output: Output, code: i32) -> Value {
 }
 
 #[test]
+fn build_from_isolated_committed_source() {
+    check_isolated_build(Lab::new());
+}
+
+#[test]
+#[ignore = "requires Rust 1.95.0 and ETL_FIXTURE_CARGO_HOME with anyhow 1, tokio 1 (macros, rt-multi-thread) and tikv-jemallocator 0.6.1"]
 fn build_real_locked_release_from_isolated_committed_source() {
     let lab = Lab::new();
-    lab.cargo(&format!("exec '{}' \"$@\"", tool("cargo").display()));
+    let home = std::env::var_os("ETL_FIXTURE_CARGO_HOME").unwrap();
+    let out = Command::new(tool("cargo"))
+        .current_dir(lab.repo(""))
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("RUSTC", tool("rustc"))
+        .env("HOME", lab.path("home"))
+        .env("CARGO_HOME", &home)
+        .args(["generate-lockfile", "--offline"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    lab.commit();
+    fs::create_dir_all(lab.path("home")).unwrap();
+    symlink(home, lab.path("home/.cargo")).unwrap();
+    for name in ["cargo", "rustc"] {
+        let path = lab.path("bin").join(name);
+        fs::remove_file(&path).unwrap();
+        symlink(tool(name), path).unwrap();
+    }
+    check_isolated_build(lab);
+}
+
+fn check_isolated_build(lab: Lab) {
     lab.put(DRIVER, "compile_error!(\"staged\");");
     lab.git(&["add", DRIVER]);
     lab.put(DRIVER, "compile_error!(\"dirty\");");
@@ -342,6 +459,16 @@ fn build_real_locked_release_from_isolated_committed_source() {
     assert!(!lab.path("out").exists());
     let build = &report["build"]["builds"][0];
     assert_eq!(build["reused"], false);
+    assert_eq!(
+        build["compatibility"]["required_destination_values"],
+        json!(["null", "ducklake"])
+    );
+    assert!(
+        build["compatibility"]["unverified"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("allocator_runtime"))
+    );
     assert_eq!(build["commit"], lab.git(&["rev-parse", "HEAD"]));
     let manifest = lab.path(build["manifest"].as_str().unwrap());
     let record: Value = serde_json::from_slice(&fs::read(manifest).unwrap()).unwrap();
@@ -817,4 +944,272 @@ fn build_cancelled_during_final_help_never_publishes() {
             .unwrap()
             .all(|e| e.unwrap().path().is_file())
     );
+}
+
+#[test]
+fn rejects_system_despite_compiled_dependency_and_commented_markers() {
+    let lab = Lab::new();
+    lab.put(
+        DRIVER,
+        r#"// replicator_allocator!() table_copy::main()
+#[global_allocator]
+static ACTIVE: std::alloc::System = std::alloc::System;
+fn main() {}"#,
+    );
+    lab.commit();
+    lab.fail("unsupported_revision");
+}
+
+#[test]
+fn rejects_partial_lab_treatment_before_compilation() {
+    let lab = Lab::new();
+    lab.cargo("exit 72");
+    for probe in [
+        r#"tracing::info!(target:"etl_lab", "dispatch");"#,
+        "tracing::info!(\n target /* target */ :\n \"etl_lab\", \"dispatch\");",
+        "pub(crate) struct LabBatch {}",
+        "tokio::task_local! { static LAB: u64; }",
+        "crate::lab_update(|b| b.flush = \"pressure\");",
+        "let lab_start = Instant::now();",
+        r##"tracing::info!(target: r#"etl_lab"#, "completed");"##,
+        r#"crate::lab_update(|_| tracing::info!(target: "changed", "completed"));"#,
+    ] {
+        lab.put("crates/etl/src/moved.rs", probe);
+        lab.commit();
+        lab.fail("unsupported_revision");
+    }
+}
+
+#[test]
+fn rejects_unadvertised_destination() {
+    let lab = Lab::new();
+    lab.synthetic(|s| s.replace("null, ducklake]", "null, csv]\n\nDisabled driver: ducklake"));
+    lab.fail("incompatible_executable");
+}
+
+#[test]
+fn rejects_pre_policy_cache_entry() {
+    let lab = Lab::new();
+    let v = lab.json(&[], 0);
+    let path = lab.path(v["build"]["builds"][0]["manifest"].as_str().unwrap());
+    let current = fs::read_to_string(&path).unwrap();
+    let old = current.replace("\"verification_policy\":2,", "");
+    assert_ne!(old, current);
+    write(&path, &old);
+    lab.fail("invalid_manifest");
+    assert_eq!(fs::read_to_string(path).unwrap(), old);
+}
+
+#[test]
+fn rejects_inactive_changed_or_misdirected_allocator_and_entry() {
+    let lab = Lab::new();
+    for (file, source, changed) in [
+        (
+            DRIVER,
+            ENTRY,
+            r#"const MARKERS: &str = "replicator_allocator!() table_copy::main()"; fn main() {}"#
+                .into(),
+        ),
+        (
+            DRIVER,
+            ENTRY,
+            ENTRY.replace("etl_benchmarks::replicator_allocator!();", ""),
+        ),
+        (
+            DRIVER,
+            ENTRY,
+            ENTRY.replace(
+                "table_copy::main()",
+                "other::main() /* table_copy::main() */",
+            ),
+        ),
+        (
+            ALLOC_PATH,
+            ALLOCATOR,
+            ALLOCATOR.replace("#[global_allocator]", "#[cfg(any())]\n#[global_allocator]"),
+        ),
+        (
+            ALLOC_PATH,
+            ALLOCATOR,
+            ALLOCATOR.replace("#[macro_export]", ""),
+        ),
+        (
+            ALLOC_PATH,
+            ALLOCATOR,
+            ALLOCATOR.replace("narenas:8", "narenas:4"),
+        ),
+        (
+            ALLOC_PATH,
+            ALLOCATOR,
+            ALLOCATOR.replace("= \"malloc_conf\"", "= \"other\""),
+        ),
+        (
+            LIB_PATH,
+            LIB,
+            LIB.replace("pub mod allocator;", "#[cfg(any())] pub mod allocator;"),
+        ),
+        (
+            "Cargo.toml",
+            ROOT,
+            ROOT.replace("background_threads_runtime_support", "profiling"),
+        ),
+    ] {
+        assert_ne!(source, changed);
+        lab.put(file, &changed);
+        lab.commit();
+        lab.fail("unsupported_revision");
+        lab.put(file, source);
+    }
+    let lock = fs::read_to_string(lab.repo("Cargo.lock")).unwrap();
+    lab.put("Cargo.lock", &lock.replace(JEMALLOC[0].2, &"0".repeat(64)));
+    lab.commit();
+    lab.fail("unsupported_revision");
+    lab.put("Cargo.lock", &lock);
+    lab.put("crates/etl-benchmarks/src/other.rs", LIB);
+    let path = "crates/etl-benchmarks/Cargo.toml";
+    let manifest = fs::read_to_string(lab.repo(path)).unwrap();
+    lab.put(
+        path,
+        &manifest.replace("cfg(not(target_env = \"msvc\"))", "cfg(windows)"),
+    );
+    lab.commit();
+    lab.fail("unsupported_revision");
+    lab.put(path, &(manifest + "\n[lib]\npath='src/other.rs'\n"));
+    lab.commit();
+    lab.fail("unsupported_revision");
+}
+
+#[test]
+fn requires_compiled_allocator_and_benchmark_library() {
+    let lab = Lab::new();
+    for (from, to) in [
+        ("background_threads_runtime_support", "profiling"),
+        ("tikv_jemalloc_sys", "wrong_sys"),
+        ("etl_benchmarks", "other_lib"),
+        (LIB_PATH, "src/other.rs"),
+    ] {
+        lab.synthetic(|s| {
+            assert!(s.contains(from));
+            s.replace(from, to)
+        });
+        lab.fail("incompatible_executable");
+    }
+}
+
+#[test]
+fn stock_accepts_unrelated_rust_and_documentation_changes() {
+    let lab = Lab::new();
+    lab.put(
+        "crates/etl/src/lib.rs",
+        r#"//! lab_update with LabBatch and LAB
+// tracing::info!(target: "etl_lab", "dispatch");
+/* lab_update */
+pub fn unrelated() -> u32 { 42 }
+"#,
+    );
+    lab.commit();
+    lab.json(&[], 0);
+}
+
+#[test]
+fn cache_rejects_rehashed_unsupported_evidence() {
+    let lab = Lab::new();
+    let v = lab.json(&[], 0);
+    let build = &v["build"]["builds"][0];
+    let path = lab.path(build["manifest"].as_str().unwrap());
+    let original = fs::read_to_string(&path).unwrap();
+    // Preserve struct order and refresh both digests. Integrity alone would
+    // allow these records, so failure must come from semantic validation.
+    for (from, to) in [
+        ("no recognized lab probes", "verified lab patch postimages"),
+        ("background_threads_runtime_support", "profiling"),
+    ] {
+        assert!(original.contains(from));
+        let changed = original.replace(from, to);
+        let artifact = changed
+            .split_once("\"artifact\":")
+            .unwrap()
+            .1
+            .split_once(",\"artifact_sha256\":")
+            .unwrap()
+            .0;
+        let changed = changed.replace(
+            build["artifact_sha256"].as_str().unwrap(),
+            Digest256::of(artifact.as_bytes()).hex(),
+        );
+        let record = changed
+            .strip_prefix("{\"record\":")
+            .unwrap()
+            .rsplit_once(",\"manifest_sha256\":")
+            .unwrap()
+            .0;
+        let changed = changed.replace(
+            build["manifest_sha256"].as_str().unwrap(),
+            Digest256::of(record.as_bytes()).hex(),
+        );
+        write(&path, &changed);
+        lab.fail("invalid_manifest");
+        assert_eq!(fs::read_to_string(&path).unwrap(), changed);
+    }
+    write(&path, original);
+    assert_eq!(lab.json(&[], 0)["build"]["builds"][0]["reused"], true);
+}
+
+#[test]
+#[ignore = "requires ETL_FIXTURE_EXPORT pointing to a private git archive of 2f8ea8a4"]
+fn audited_stock_and_diagnostic_postimages() {
+    let lab = Lab(tempdir().unwrap());
+    let export = PathBuf::from(std::env::var_os("ETL_FIXTURE_EXPORT").unwrap());
+    assert!(!export.join(".git").exists());
+    assert!(
+        Command::new("cp")
+            .arg("-a")
+            .arg(export)
+            .arg(lab.repo(""))
+            .status()
+            .unwrap()
+            .success()
+    );
+    lab.git(&["init", "--template=", "-b", "main"]);
+    lab.git(&["add", "-f", "."]);
+    lab.commit();
+    lab.plan("HEAD", "");
+    lab.script("rustc", "exit 1");
+    lab.cargo("exit 72");
+    // Both reach the compile sentinel only after exact source, postimage
+    // (diagnostic) and actual metadata checks.
+    for mode in ["stock", "diagnostic"] {
+        let v = lab.json(&["--mode", mode], 3);
+        assert_eq!(v["error"]["exit_code"], 72, "{v}");
+    }
+    lab.git(&[
+        "apply",
+        concat!(env!("CARGO_MANIFEST_DIR"), "/src/build/diagnostic.patch"),
+    ]);
+    lab.commit();
+    let files = lab.git(&["diff", "--name-only", "HEAD^", "HEAD"]);
+    let originals: Vec<_> = files
+        .lines()
+        .map(|p| (p, fs::read_to_string(lab.repo(p)).unwrap()))
+        .collect();
+    for replacement in [
+        "target: \"etl_lab\"",
+        "target:\"etl_lab\"",
+        "target\n :\n \"etl_lab\"",
+    ] {
+        let mut count = 0;
+        for (path, text) in &originals {
+            count += text.matches("target: \"etl_lab\"").count();
+            lab.put(path, &text.replace("target: \"etl_lab\"", replacement));
+        }
+        assert_eq!(count, 11);
+        if replacement != "target: \"etl_lab\"" {
+            lab.commit();
+        }
+        for mode in ["stock", "diagnostic"] {
+            let v = lab.json(&["--mode", mode], 3);
+            assert_eq!(v["error"]["kind"], "unsupported_revision", "{v}");
+            assert!(v["error"]["build_log"].is_null());
+        }
+    }
 }

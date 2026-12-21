@@ -5,6 +5,7 @@ use crate::{
     plan::Mode,
     revision::{Source, inventory},
 };
+use proc_macro2::{TokenStream, TokenTree};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -36,6 +37,7 @@ pub(super) fn prepare(
     stock: &Path,
     run: &Supervisor<'_>,
 ) -> Result<(PathBuf, Treatment)> {
+    require_stock(stock, source, run)?;
     let mut treatment = Treatment {
         mode,
         patch_sha256: None,
@@ -145,14 +147,69 @@ const PATCHED: &[(&str, &str)] = &[
     ),
 ];
 
-pub(super) fn has_probes(root: &Path) -> Result<bool> {
-    for (name, _) in PATCHED {
-        let path = root.join(name);
-        if path.is_file() && crate::local::read_text(&path)?.contains("target: \"etl_lab\"") {
-            return Ok(true);
+// Reserve the adapter's identifiers even in inactive modules. Tokenize only
+// candidate files so comments and documentation cannot masquerade as code.
+// This recognizes our treatment, not arbitrary third-party instrumentation.
+fn probe_tokens(tokens: TokenStream, driver: bool) -> bool {
+    let mut stack = vec![tokens.into_iter()];
+    while let Some(stream) = stack.last_mut() {
+        match stream.next() {
+            None => {
+                stack.pop();
+            }
+            Some(TokenTree::Group(group)) => stack.push(group.stream().into_iter()),
+            Some(TokenTree::Ident(ident)) => {
+                let name = ident.to_string();
+                let name = name.trim_start_matches("r#");
+                if matches!(name, "LAB" | "LabBatch")
+                    || name.starts_with("lab_")
+                    || driver && name == "notify_on_table_sync_complete"
+                {
+                    return true;
+                }
+            }
+            Some(TokenTree::Literal(literal)) => {
+                let value = literal.to_string();
+                if value.trim_start_matches('r').trim_matches('#') == r#""etl_lab""# {
+                    return true;
+                }
+            }
+            Some(TokenTree::Punct(_)) => {}
         }
     }
-    Ok(false)
+    false
+}
+
+fn require_stock(root: &Path, source: &Source, run: &Supervisor<'_>) -> Result<()> {
+    for name in source.blobs.keys().filter(|name| name.ends_with(".rs")) {
+        run.check()?;
+        let text = crate::local::read_text(&root.join(name))?;
+        let driver = name == "crates/etl-benchmarks/src/table_copy.rs";
+        let candidate = ["lab_", "etl_lab", "LAB", "LabBatch"]
+            .iter()
+            .any(|s| text.contains(s))
+            || driver && text.contains("notify_on_table_sync_complete");
+        if !candidate {
+            continue;
+        }
+        if PATCHED
+            .iter()
+            .any(|&(file, sha)| name == file && Digest256::of(text.as_bytes()).hex() == sha)
+        {
+            return Err(Error::unsupported(
+                "Input already contains a laboratory patch postimage.",
+            ));
+        }
+        let tokens = text.parse().map_err(|_| {
+            Error::unsupported("Cannot distinguish laboratory probes in Rust source.")
+        })?;
+        if probe_tokens(tokens, driver) {
+            return Err(Error::unsupported(
+                "Input contains possible laboratory instrumentation. Select unmodified source.",
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
