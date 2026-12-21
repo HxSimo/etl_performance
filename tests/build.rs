@@ -968,6 +968,9 @@ fn rejects_partial_lab_treatment_before_compilation() {
         r#"tracing::info!(target:"etl_lab", "dispatch");"#,
         "tracing::info!(\n target /* target */ :\n \"etl_lab\", \"dispatch\");",
         "pub(crate) struct LabBatch {}",
+        "struct LabPartition {}",
+        "struct LabWrite {}",
+        "struct Completed { lab_sent: bool }",
         "tokio::task_local! { static LAB: u64; }",
         "crate::lab_update(|b| b.flush = \"pressure\");",
         "let lab_start = Instant::now();",
@@ -1182,10 +1185,22 @@ fn audited_stock_and_diagnostic_postimages() {
         let v = lab.json(&["--mode", mode], 3);
         assert_eq!(v["error"]["exit_code"], 72, "{v}");
     }
-    lab.git(&[
-        "apply",
-        concat!(env!("CARGO_MANIFEST_DIR"), "/src/build/diagnostic.patch"),
-    ]);
+    let completion = "crates/etl/src/destination/async_result.rs";
+    let original = fs::read_to_string(lab.repo(completion)).unwrap();
+    lab.put(completion, &format!("{original}\n// changed boundary\n"));
+    lab.commit();
+    let v = lab.json(&["--mode", "diagnostic"], 3);
+    assert_eq!(v["error"]["kind"], "unsupported_diagnostic", "{v}");
+    assert!(v["error"]["message"].as_str().unwrap().contains(completion));
+    lab.put(completion, &original);
+    lab.commit();
+    let patch = concat!(env!("CARGO_MANIFEST_DIR"), "/src/build/diagnostic.patch");
+    lab.git(&["apply", "--check", "--whitespace=error", patch]);
+    lab.git(&["apply", "--whitespace=error", patch]);
+    lab.git(&["apply", "--reverse", "--check", patch]);
+    lab.git(&["apply", "--reverse", patch]);
+    assert!(lab.git(&["status", "--porcelain"]).is_empty());
+    lab.git(&["apply", patch]);
     lab.commit();
     let files = lab.git(&["diff", "--name-only", "HEAD^", "HEAD"]);
     let originals: Vec<_> = files
@@ -1202,7 +1217,7 @@ fn audited_stock_and_diagnostic_postimages() {
             count += text.matches("target: \"etl_lab\"").count();
             lab.put(path, &text.replace("target: \"etl_lab\"", replacement));
         }
-        assert_eq!(count, 11);
+        assert_eq!(count, 9);
         if replacement != "target: \"etl_lab\"" {
             lab.commit();
         }

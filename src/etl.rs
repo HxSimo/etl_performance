@@ -17,7 +17,7 @@ use std::{
     path::Path,
 };
 
-pub(crate) const BOUNDARIES: &[(&str, &str, &str)] = &[
+const BOUNDARIES: &[(&str, &str, &str)] = &[
     (
         "COPY reception, pending and text decode",
         "crates/etl/src/postgres/stream/table_copy.rs",
@@ -84,6 +84,22 @@ pub(crate) const BOUNDARIES: &[(&str, &str, &str)] = &[
         "f4091dcfb7cc9d84ae8bd5b05a642bc3048544aa",
     ),
 ];
+
+// Keep stock compatibility records stable. Only tracing v2 reads the
+// distinction between a sender timestamp and the closed-channel fallback.
+pub(crate) fn boundaries(
+    mode: Mode,
+) -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
+    BOUNDARIES
+        .iter()
+        .copied()
+        .chain((mode == Mode::Diagnostic).then_some((
+            "completion signal and receiver fallback",
+            "crates/etl/src/destination/async_result.rs",
+            "a5f05c631ccbd515604ccc443d6c392c31bd12e2",
+        )))
+}
+
 const OPTIONS: &[&str] = &[
     "--destination",
     "--publication-name",
@@ -121,9 +137,8 @@ pub struct Compatibility {
 }
 
 pub(crate) fn compatibility(source: &Source, mode: Mode) -> Compatibility {
-    let diagnostic_boundaries = BOUNDARIES
-        .iter()
-        .map(|&(label, path, id)| {
+    let diagnostic_boundaries = boundaries(mode)
+        .map(|(label, path, id)| {
             let status = if source.blobs.get(path).map(String::as_str) != Some(id) {
                 Boundary::Unrecognized
             } else if mode == Mode::Diagnostic {

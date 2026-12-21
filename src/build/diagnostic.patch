@@ -1,35 +1,241 @@
 diff --git a/crates/etl/src/lib.rs b/crates/etl/src/lib.rs
 --- a/crates/etl/src/lib.rs
 +++ b/crates/etl/src/lib.rs
-@@ -127,3 +127,24 @@
+@@ -127,3 +127,204 @@
  #[doc(hidden)]
  #[cfg(any(test, feature = "test-utils"))]
  pub mod test_utils;
 +
-+// One accumulator per partition future, including across Tokio migrations.
-+#[derive(Default, Debug)]
-+pub(crate) struct LabBatch {
-+    pub polls: u64,
-+    pub received_bytes: usize,
-+    pub poll_time: std::time::Duration,
-+    pub pending_since: Option<std::time::Instant>,
-+    pub pending_time: std::time::Duration,
-+    pub decode: std::time::Duration,
-+    pub accumulation: std::time::Duration,
-+    pub flush: &'static str,
++// One scoped value per partition future, including across Tokio migrations.
++mod lab_copy {
++    use crate::destination::{TableCopyAttemptId, TableCopyBatchId};
++    use std::time::{Duration, Instant};
++
++    // Missing offsets stay absent. A measured zero is numeric. Saturated
++    // duration sums also exceed u64 nanoseconds and become unavailable.
++    fn ns(d: Duration) -> Option<u64> {
++        d.as_nanos().try_into().ok()
++    }
++
++    fn elapsed(start: Instant, end: Instant) -> Option<u64> {
++        ns(end.checked_duration_since(start)?)
++    }
++
++    #[derive(Default)]
++    pub(crate) struct LabBatch {
++        pub id: Option<TableCopyBatchId>,
++        pub rows: u64,
++        pub received_bytes: usize,
++        pub decode: Duration,
++        pub accumulation: Duration,
++        polls: u64,
++        poll_time: Duration,
++        local_pending: Duration,
++        local_count: u64,
++        flush: Option<&'static str>,
++    }
++
++    pub(crate) struct LabPartition {
++        attempt: TableCopyAttemptId,
++        partition: usize,
++        pub batch: LabBatch,
++        pub outcome: &'static str,
++        pending_since: Option<Instant>,
++        consumer_start: Option<Instant>,
++        consumer_end: Option<Instant>,
++    }
++
++    impl LabPartition {
++        pub fn new(attempt: TableCopyAttemptId, partition: usize) -> Self {
++            Self {
++                attempt,
++                partition,
++                batch: LabBatch::default(),
++                outcome: "incomplete",
++                pending_since: None,
++                consumer_start: None,
++                consumer_end: None,
++            }
++        }
++
++        // A second nonempty flush needs at least one more source poll.
++        // Hold the old window until that poll (or drop), never a batch queue.
++        pub fn flush(&mut self, reason: &'static str, now: Instant) {
++            self.batch.flush = Some(reason);
++            self.consumer_start = Some(now);
++        }
++
++        pub fn consumer_done(&mut self, now: Instant) {
++            self.consumer_end = Some(now);
++        }
++
++        pub fn poll(&mut self, start: Instant, end: Instant, pending: bool) {
++            if self.consumer_start.is_some() {
++                self.emit(start, "next_poll", true);
++            } else if let Some(t) = self.pending_since.take() {
++                self.batch.local_count = self.batch.local_count.saturating_add(1);
++                self.batch.local_pending =
++                    self.batch.local_pending.saturating_add(start.duration_since(t));
++            }
++            self.batch.polls = self.batch.polls.saturating_add(1);
++            self.batch.poll_time = self.batch.poll_time.saturating_add(end.duration_since(start));
++            self.pending_since = pending.then_some(end);
++        }
++
++        fn emit(&mut self, now: Instant, end: &'static str, repolled: bool) {
++            let b = std::mem::take(&mut self.batch);
++            let pending = self.pending_since.take().and_then(|t| elapsed(t, now));
++            let consumer = self.consumer_start.take();
++            let done = self.consumer_end.take();
++            // Consumer time can be nested in a cross-flush Pending gap.
++            // Neither the gap nor its residual identifies a wait cause.
++            tracing::info!(target: "etl_lab",
++                attempt = tracing::field::display(self.attempt), partition = self.partition,
++                batch = b.id.map(tracing::field::display), flush = b.flush, end = end,
++                rows = b.rows, received_bytes = b.received_bytes,
++                polls = b.polls, poll_ns = ns(b.poll_time),
++                decode_ns = ns(b.decode), accumulation_ns = ns(b.accumulation),
++                local_pending_count = b.local_count, local_pending_ns = ns(b.local_pending),
++                cross_flush_pending_ns = if repolled { pending } else { None },
++                pending_open_ns = if repolled { None } else { pending },
++                consumer_ns = consumer.and_then(|t| elapsed(t, done?)),
++                consumer_open_ns = consumer.filter(|_| done.is_none()).and_then(|t| elapsed(t, now)),
++                "source_window");
++        }
++    }
++
++    impl Drop for LabPartition {
++        fn drop(&mut self) {
++            self.emit(Instant::now(), self.outcome, false);
++        }
++    }
++
++    // One record per allocated data ID or ID-less barrier. Drop outside
++    // the admission guard also covers early returns and cancelled awaits.
++    pub(crate) struct LabWrite {
++        attempt: TableCopyAttemptId,
++        batch: Option<TableCopyBatchId>,
++        origin: Instant,
++        admission: &'static str,
++        waiting: Option<Instant>,
++        admission_ns: Option<u64>,
++        invoked: Option<Instant>,
++        returned: Option<Instant>,
++        method: &'static str,
++        sender: Option<Instant>,
++        resumed: Option<Instant>,
++        completion: &'static str,
++    }
++
++    impl LabWrite {
++        pub fn new(
++            attempt: TableCopyAttemptId,
++            batch: Option<TableCopyBatchId>,
++            origin: Instant,
++        ) -> Self {
++            Self {
++                attempt,
++                batch,
++                origin,
++                admission: "not_applicable",
++                waiting: None,
++                admission_ns: None,
++                invoked: None,
++                returned: None,
++                method: "not_invoked",
++                sender: None,
++                resumed: None,
++                completion: "unobserved",
++            }
++        }
++
++        pub fn admitting(&mut self, now: Instant) {
++            self.waiting = Some(now);
++            self.admission = "awaiting";
++        }
++
++        pub fn acquired(&mut self, now: Instant, closed: bool) {
++            self.admission_ns = self.waiting.and_then(|t| elapsed(t, now));
++            self.admission = if closed { "closed" } else { "open" };
++        }
++
++        pub fn invoked(&mut self, now: Instant) {
++            self.invoked = Some(now);
++            self.method = "incomplete";
++        }
++
++        pub fn returned(&mut self, now: Instant, ok: bool) {
++            self.returned = Some(now);
++            self.method = if ok { "submitted" } else { "error" };
++        }
++
++        pub fn received(
++            &mut self,
++            sender: Option<Instant>,
++            resumed: Instant,
++            status: &'static str,
++        ) {
++            self.sender = sender;
++            self.resumed = Some(resumed);
++            self.completion = if sender.is_some() { status } else { "channel_closed" };
++        }
++    }
++
++    impl Drop for LabWrite {
++        fn drop(&mut self) {
++            // Offsets from native dispatched_at or barrier entry. A sender
++            // can complete synchronously, before the method itself returns.
++            let offset = |t| elapsed(self.origin, t);
++            tracing::info!(target: "etl_lab",
++                attempt = tracing::field::display(self.attempt), batch = self.batch.map(tracing::field::display),
++                kind = if self.batch.is_some() { "data" } else { "barrier" },
++                admission = self.admission, admission_start_ns = self.waiting.and_then(offset),
++                admission_ns = self.admission_ns, method = self.method,
++                invoked_ns = self.invoked.and_then(offset), returned_ns = self.returned.and_then(offset),
++                method_ns = self.invoked.and_then(|t| elapsed(t, self.returned?)),
++                completion = self.completion, sender_ns = self.sender.and_then(offset),
++                resumed_ns = self.resumed.and_then(offset), "write");
++        }
++    }
 +}
 +
 +tokio::task_local! {
-+    pub(crate) static LAB: std::cell::RefCell<LabBatch>;
++    pub(crate) static LAB: std::cell::RefCell<lab_copy::LabPartition>;
 +}
 +
-+pub(crate) fn lab_update(f: impl FnOnce(&mut LabBatch)) {
++pub(crate) fn lab_update(f: impl FnOnce(&mut lab_copy::LabPartition)) {
 +    let _ = LAB.try_with(|v| f(&mut v.borrow_mut()));
 +}
+diff --git a/crates/etl/src/destination/async_result.rs b/crates/etl/src/destination/async_result.rs
+--- a/crates/etl/src/destination/async_result.rs
++++ b/crates/etl/src/destination/async_result.rs
+@@ -215,11 +215,13 @@
+             Poll::Ready(Ok((completed_at, result))) => Poll::Ready(CompletedAsyncResult {
+                 metadata: this.metadata.take(),
+                 completed_at,
++                lab_sent: true,
+                 result,
+             }),
+             Poll::Ready(Err(_)) => Poll::Ready(CompletedAsyncResult {
+                 metadata: this.metadata.take(),
+                 completed_at: Instant::now(),
++                lab_sent: false,
+                 result: Err(etl_error!(
+                     ErrorKind::DestinationError,
+                     "Async result channel closed before sending"
+@@ -237,6 +239,8 @@
+     metadata: Option<M>,
+     /// Instant at which the sender reported completion.
+     completed_at: Instant,
++    // On channel closure the native timestamp is a receiver fallback.
++    pub(crate) lab_sent: bool,
+     /// Final operation result.
+     result: EtlResult<T>,
+ }
 diff --git a/crates/etl/src/postgres/stream/table_copy.rs b/crates/etl/src/postgres/stream/table_copy.rs
 --- a/crates/etl/src/postgres/stream/table_copy.rs
 +++ b/crates/etl/src/postgres/stream/table_copy.rs
-@@ -81,7 +81,20 @@
+@@ -81,7 +81,11 @@
      fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
          let this = self.project();
 
@@ -37,21 +243,12 @@ diff --git a/crates/etl/src/postgres/stream/table_copy.rs b/crates/etl/src/postg
 +        let start = std::time::Instant::now();
 +        let item = this.stream.poll_next(cx);
 +        let end = std::time::Instant::now();
-+        crate::lab_update(|b| {
-+            b.polls += 1;
-+            b.poll_time += end.duration_since(start);
-+            if let Some(t) = b.pending_since.take() {
-+                b.pending_time += start.duration_since(t);
-+            }
-+            if item.is_pending() {
-+                b.pending_since = Some(end);
-+            }
-+        });
++        crate::lab_update(|p| p.poll(start, end, item.is_pending()));
 +        match item {
              Poll::Pending => Poll::Pending,
              // Row copy received.
              Poll::Ready(Some(Ok(row))) => {
-@@ -90,11 +103,18 @@
+@@ -90,11 +94,18 @@
                  // Conversion step: transform raw bytes into structured
                  // TableRow. This is where most errors occur due to data format
                  // or type issues.
@@ -64,9 +261,9 @@ diff --git a/crates/etl/src/postgres/stream/table_copy.rs b/crates/etl/src/postg
 -                ) {
 +                );
 +                let elapsed = start.elapsed();
-+                crate::lab_update(|b| {
-+                    b.received_bytes += row.len();
-+                    b.decode += elapsed;
++                crate::lab_update(|p| {
++                    p.batch.received_bytes = p.batch.received_bytes.saturating_add(row.len());
++                    p.batch.decode = p.batch.decode.saturating_add(elapsed);
 +                });
 +                match parsed {
                      Ok(row) => Poll::Ready(Some(Ok(TableCopyRow { row, metadata }))),
@@ -75,14 +272,14 @@ diff --git a/crates/etl/src/postgres/stream/table_copy.rs b/crates/etl/src/postg
 diff --git a/crates/etl/src/runtime/concurrency/stream.rs b/crates/etl/src/runtime/concurrency/stream.rs
 --- a/crates/etl/src/runtime/concurrency/stream.rs
 +++ b/crates/etl/src/runtime/concurrency/stream.rs
-@@ -234,6 +234,7 @@
-                 );
+@@ -235,6 +235,7 @@
                  this.deadline.set(None);
 
-+                crate::lab_update(|b| b.flush = "pressure");
                  let batch = take_batch(this.items, this.batch_size_hint_bytes);
++                crate::lab_update(|p| p.flush("pressure", std::time::Instant::now()));
 
                  return Poll::Ready(Some(Ok(batch)));
+             }
 @@ -245,6 +246,7 @@
          loop {
              match this.stream.as_mut().poll_next(cx) {
@@ -91,51 +288,62 @@ diff --git a/crates/etl/src/runtime/concurrency/stream.rs b/crates/etl/src/runti
                      // Start the fill timer only when a batch becomes non-empty.
                      // Otherwise, an idle stream could expire the timer before
                      // the first item arrives and flush that item immediately.
-@@ -259,6 +261,8 @@
+@@ -259,6 +261,11 @@
                      *this.batch_size_hint_bytes =
                          this.batch_size_hint_bytes.saturating_add(item_size_hint_bytes);
                      this.items.push(item);
 +                    let elapsed = lab_start.elapsed();
-+                    crate::lab_update(|b| b.accumulation += elapsed);
++                    crate::lab_update(|p| {
++                        p.batch.rows = p.batch.rows.saturating_add(1);
++                        p.batch.accumulation = p.batch.accumulation.saturating_add(elapsed);
++                    });
 
                      // If backpressure activated while the source was ready,
                      // flush the accumulated data before pausing source intake.
-@@ -268,6 +272,7 @@
-                         *this.paused_for_memory = true;
+@@ -269,6 +276,7 @@
                          this.deadline.set(None);
 
-+                        crate::lab_update(|b| b.flush = "pressure");
                          let batch = take_batch(this.items, this.batch_size_hint_bytes);
++                        crate::lab_update(|p| p.flush("pressure", std::time::Instant::now()));
 
                          return Poll::Ready(Some(Ok(batch)));
-@@ -283,6 +288,7 @@
-                     {
+                     }
+@@ -284,6 +292,7 @@
                          this.deadline.set(None);
 
-+                        crate::lab_update(|b| b.flush = "target");
                          let batch = take_batch(this.items, this.batch_size_hint_bytes);
++                        crate::lab_update(|p| p.flush("target", std::time::Instant::now()));
 
                          return Poll::Ready(Some(Ok(batch)));
-@@ -305,6 +311,7 @@
-                     let last = if this.items.is_empty() {
+                     }
+@@ -306,6 +315,7 @@
                          None
                      } else {
-+                        crate::lab_update(|b| b.flush = "eof");
                          let batch = take_batch(this.items, this.batch_size_hint_bytes);
++                        crate::lab_update(|p| p.flush("eof", std::time::Instant::now()));
 
                          Some(Ok(batch))
-@@ -326,6 +333,7 @@
-             ready!(deadline.poll(cx));
+                     };
+@@ -327,6 +337,7 @@
              this.deadline.set(None);
 
-+            crate::lab_update(|b| b.flush = "deadline");
              let batch = take_batch(this.items, this.batch_size_hint_bytes);
++            crate::lab_update(|p| p.flush("deadline", std::time::Instant::now()));
 
              return Poll::Ready(Some(Ok(batch)));
+         }
 diff --git a/crates/etl/src/replication/table_sync/copy.rs b/crates/etl/src/replication/table_sync/copy.rs
 --- a/crates/etl/src/replication/table_sync/copy.rs
 +++ b/crates/etl/src/replication/table_sync/copy.rs
-@@ -120,7 +120,7 @@
+@@ -106,6 +106,7 @@
+ /// A physical ctid range copied by one worker.
+ #[derive(Debug)]
+ struct TableCopyPartition {
++    lab_partition: usize,
+     /// The table to issue COPY against.
+     source_table_id: TableId,
+     /// The table used to resolve publication row filters.
+@@ -120,7 +121,7 @@
  #[derive(Debug)]
  pub(super) struct TableCopyAttempt {
      /// The table-copy execution shared by every generated batch ID.
@@ -144,7 +352,15 @@ diff --git a/crates/etl/src/replication/table_sync/copy.rs b/crates/etl/src/repl
      /// The next attempt-local sequence to allocate.
      next_sequence: AtomicU64,
      /// Closes submissions before the destination discards the failed copy.
-@@ -507,7 +507,10 @@
+@@ -460,6 +461,7 @@
+             // the leaf table while publication row filters are resolved from
+             // the tracked table.
+             copy_partitions.push(TableCopyPartition {
++                lab_partition: copy_partitions.len(),
+                 source_table_id,
+                 filter_table_id: table_id,
+                 ctid_partition,
+@@ -507,7 +509,10 @@
          let Some(copy_partition) = copy_partition else {
              // The queue is fully populated before workers start; an empty queue
              // means all CTID work has been claimed.
@@ -155,7 +371,7 @@ diff --git a/crates/etl/src/replication/table_sync/copy.rs b/crates/etl/src/repl
 
              return Ok(total_progress);
          };
-@@ -585,7 +588,7 @@
+@@ -585,7 +590,7 @@
      );
      pin!(table_copy_stream);
 
@@ -164,59 +380,101 @@ diff --git a/crates/etl/src/replication/table_sync/copy.rs b/crates/etl/src/repl
          activity_handle,
          table_copy_stream.as_mut(),
          connection_updates_rx,
-@@ -593,8 +596,8 @@
+@@ -593,8 +598,19 @@
          copy_attempt,
          destination,
          emit_egress_metrics,
 -    )
 -    .await?;
 +    );
-+    let progress = crate::LAB.scope(Default::default(), read).await?;
++    let lab_partition = crate::lab_copy::LabPartition::new(
++        copy_attempt.attempt_id, partition.lab_partition,
++    );
++    let progress = crate::LAB.scope(std::cell::RefCell::new(lab_partition), async {
++        let result = read.await;
++        crate::lab_update(|p| {
++            if p.outcome == "incomplete" {
++                p.outcome = if result.is_err() { "error" } else { "eof" };
++            }
++        });
++        result
++    }).await?;
 
      let total_duration_secs = start_time.elapsed().as_secs_f64();
      counter!(ETL_TABLE_COPY_PARTITIONS_TOTAL).increment(1);
-@@ -692,6 +695,12 @@
+@@ -668,7 +684,9 @@
+                     return Ok(progress);
+                 };
+
+-                let table_copy_rows = table_rows?;
++                let table_copy_rows = table_rows.inspect_err(|_| {
++                    crate::lab_update(|p| p.outcome = "source_error");
++                })?;
+                 let row_count = table_copy_rows.len() as u64;
+                 let mut table_copy_batch_metadata = TableCopyPayloadMetadata::default();
+                 let table_rows = table_copy_rows
+@@ -692,6 +710,10 @@
                  let dispatched_at = Instant::now();
                  let (flush_result, pending_flush_result) = WriteTableRowsResult::new(());
                  let batch_id = copy_attempt.next_batch_id()?;
-+                crate::lab_update(|b| {
-+                    tracing::info!(target: "etl_lab", batch = %batch_id, row_count,
-+                        batch_work = ?b, "dispatch");
-+                    let pending = b.pending_since;
-+                    *b = crate::LabBatch { pending_since: pending, ..Default::default() };
-+                });
++                crate::lab_update(|p| p.batch.id = Some(batch_id));
++                let mut lab_write = crate::lab_copy::LabWrite::new(
++                    copy_attempt.attempt_id, Some(batch_id), dispatched_at,
++                );
 
                  // Inline writes are fine here: each partition has its own task
                  // and awaits both the method and its result before reading
-@@ -705,6 +714,7 @@
+@@ -700,23 +722,35 @@
+                 {
+                     // Aborting the tasks can race a sibling currently inside
+                     // dispatch. Fence that call before discarding the buffer.
++                    lab_write.admitting(Instant::now());
+                     let writes_closed = copy_attempt.writes_closed.read().await;
++                    lab_write.acquired(Instant::now(), *writes_closed);
+                     if *writes_closed {
++                        crate::lab_update(|p| p.outcome = "closed");
                          return Ok(progress);
                      }
 
-+                    let lab_write = Instant::now();
-                     destination
+-                    destination
++                    lab_write.invoked(Instant::now());
++                    let lab_result = destination
                          .write_table_rows(
                              &replicated_table_schema,
-@@ -713,11 +723,16 @@
+                             Some(batch_id),
+                             table_rows,
                              flush_result,
                          )
-                         .await?;
-+                    tracing::info!(target: "etl_lab", batch = %batch_id,
-+                        elapsed = ?lab_write.elapsed(), "write_call");
+-                        .await?;
++                        .await;
++                    lab_write.returned(Instant::now(), lab_result.is_ok());
++                    lab_result?;
                  }
                  let completed_flush_result = pending_flush_result.await;
++                let lab_resumed = Instant::now();
++                let lab_sent = completed_flush_result.lab_sent;
                  let (_, completed_at, result) =
                      completed_flush_result.into_parts_with_completion();
++                lab_write.received(
++                    lab_sent.then_some(completed_at), lab_resumed,
++                    result.as_ref().map_or("error", |status| status.as_str()),
++                );
                  let write_status = result?;
-+                tracing::info!(target: "etl_lab", batch = %batch_id, status = write_status.as_str(),
-+                    sender = ?completed_at.saturating_duration_since(dispatched_at),
-+                    resumed = ?dispatched_at.elapsed(), "completed");
 
                  // Observe completed destination writes, including accepted
-                 // batches whose durability is confirmed by the final barrier.
+@@ -745,6 +779,8 @@
+
+                 #[cfg(feature = "failpoints")]
+                 etl_fail_point(TABLE_SYNC_AFTER_COPY_BATCH_FP)?;
++                drop(lab_write);
++                crate::lab_update(|p| p.consumer_done(Instant::now()));
+             }
+         }
+     }
 diff --git a/crates/etl/src/replication/table_sync/mod.rs b/crates/etl/src/replication/table_sync/mod.rs
 --- a/crates/etl/src/replication/table_sync/mod.rs
 +++ b/crates/etl/src/replication/table_sync/mod.rs
-@@ -319,11 +319,15 @@
+@@ -319,11 +319,17 @@
 
                  // Postgres cannot start replication inside the copy
                  // transaction.
@@ -228,19 +486,42 @@ diff --git a/crates/etl/src/replication/table_sync/mod.rs b/crates/etl/src/repli
                  // An empty write creates empty tables and confirms durability
                  // for any previously accepted batches.
                  if total_table_copy_rows == 0 || table_copy_barrier_required {
-+                    let lab_finish = std::time::Instant::now();
++                    let mut lab_write = crate::lab_copy::LabWrite::new(
++                        copy_attempt.attempt_id, None, std::time::Instant::now(),
++                    );
                      let (flush_result, pending_flush_result) = WriteTableRowsResult::new(());
                      // The copy is still incomplete, so both the method call and
                      // its result wait can be interrupted. Restart drops the
-@@ -353,6 +357,8 @@
-                             "Table copy durability barrier did not confirm durability"
-                         ),
-                     }
-+                    tracing::info!(target: "etl_lab", attempt = %copy_attempt.attempt_id,
-+                        elapsed = ?lab_finish.elapsed(), "durable_finish");
-                 }
-
-                 Ok(Some((total_table_copy_rows, total_table_copy_duration_secs)))
+@@ -331,15 +337,26 @@
+                     // it again from a fresh snapshot.
+                     let ShutdownResult::Ok(write_status) = with_shutdown!(
+                         async {
+-                            destination
++                            lab_write.invoked(std::time::Instant::now());
++                            let lab_result = destination
+                                 .write_table_rows(
+                                     &replicated_table_schema,
+                                     None,
+                                     Vec::new(),
+                                     flush_result,
+                                 )
+-                                .await?;
+-                            pending_flush_result.await.into_result()
++                                .await;
++                            lab_write.returned(std::time::Instant::now(), lab_result.is_ok());
++                            lab_result?;
++                            let completed = pending_flush_result.await;
++                            let lab_resumed = std::time::Instant::now();
++                            let lab_sent = completed.lab_sent;
++                            let (_, completed_at, result) = completed.into_parts_with_completion();
++                            lab_write.received(
++                                lab_sent.then_some(completed_at), lab_resumed,
++                                result.as_ref().map_or("error", |status| status.as_str()),
++                            );
++                            result
+                         },
+                         shutdown_token,
+                     ) else {
 diff --git a/crates/etl-destinations/src/ducklake/core.rs b/crates/etl-destinations/src/ducklake/core.rs
 --- a/crates/etl-destinations/src/ducklake/core.rs
 +++ b/crates/etl-destinations/src/ducklake/core.rs

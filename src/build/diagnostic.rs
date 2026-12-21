@@ -1,7 +1,7 @@
 use super::{Error, Kind, Result, Supervisor, process::command};
 use crate::{
     Digest256,
-    etl::BOUNDARIES,
+    etl::boundaries,
     plan::Mode,
     revision::{Source, inventory},
 };
@@ -50,7 +50,7 @@ pub(super) fn prepare(
     if mode == Mode::Stock {
         return Ok((stock.to_owned(), treatment));
     }
-    for &(boundary, file, blob) in BOUNDARIES {
+    for (boundary, file, blob) in boundaries(mode) {
         if source.blobs.get(file).map(String::as_str) != Some(blob) {
             return Err(unsupported(format!(
                 "Unrecognized {boundary} boundary in {file}. No diagnostic patch applied."
@@ -106,7 +106,7 @@ fn apply(
         return Err(unsupported("Diagnostic patch postimage mismatch."));
     }
     treatment.patch_sha256 = Some(Digest256::of(bytes));
-    treatment.adapter = Some("etl_lab tracing v1, single table, immediate writes".into());
+    treatment.adapter = Some("etl_lab tracing v2, single table, immediate writes".into());
     treatment.build_source_sha256 = super::hash(&expected)?;
     treatment.sync_observer_timeout_s = Some(30);
     Ok((root, treatment))
@@ -115,23 +115,27 @@ fn apply(
 const PATCHED: &[(&str, &str)] = &[
     (
         "crates/etl/src/lib.rs",
-        "6b7f25b04e8d53b71ceede40cb71a711c283f963c06b312e4fe7d7066c63f664",
+        "bb2c24d95b031b970d5dcc652eaa0d82387e00d38ffa4408bccdeeff70d54223",
+    ),
+    (
+        "crates/etl/src/destination/async_result.rs",
+        "abca5411af0d039d268a5fbe2b48a5639b468f4b15ab113335c5420bc6091c09",
     ),
     (
         "crates/etl/src/postgres/stream/table_copy.rs",
-        "f6dacd0c162e66585944918040b0b194805da1338c7b53a74ad8b56279d872aa",
+        "3049d023822a050f8b4e008173b2098f750061e78852b9334c23fc639bce57ee",
     ),
     (
         "crates/etl/src/runtime/concurrency/stream.rs",
-        "b007c72e8a40ac3ddcbd5cb1612f662ae6e69b9cceb192e40ead614ecafde309",
+        "330770748df250d5de3b8d2d9bb40a721ab781f5b3f599e5c18c269fd97ff871",
     ),
     (
         "crates/etl/src/replication/table_sync/copy.rs",
-        "0594865bfd85d6cfab53d826c90b171333cef29b5b56c2ce5b25e2691c2f8644",
+        "b1671d79635e46df44dce11a97b64ffdebe443ebb285d9e5d002e7eb55dedbe8",
     ),
     (
         "crates/etl/src/replication/table_sync/mod.rs",
-        "884ceca9d223b46ed55924cb83d13ca485ef66a9909cd370090ba1d5e39c5978",
+        "c895ccff556299ac150240e7f6f3d11f1f7426a762fe338b84ae74848a28f466",
     ),
     (
         "crates/etl-destinations/src/ducklake/core.rs",
@@ -150,6 +154,8 @@ const PATCHED: &[(&str, &str)] = &[
 // Reserve the adapter's identifiers even in inactive modules. Tokenize only
 // candidate files so comments and documentation cannot masquerade as code.
 // This recognizes our treatment, not arbitrary third-party instrumentation.
+const PROBE_NAMES: &[&str] = &["LAB", "LabBatch", "LabPartition", "LabWrite"];
+
 fn probe_tokens(tokens: TokenStream, driver: bool) -> bool {
     let mut stack = vec![tokens.into_iter()];
     while let Some(stream) = stack.last_mut() {
@@ -161,7 +167,7 @@ fn probe_tokens(tokens: TokenStream, driver: bool) -> bool {
             Some(TokenTree::Ident(ident)) => {
                 let name = ident.to_string();
                 let name = name.trim_start_matches("r#");
-                if matches!(name, "LAB" | "LabBatch")
+                if PROBE_NAMES.contains(&name)
                     || name.starts_with("lab_")
                     || driver && name == "notify_on_table_sync_complete"
                 {
@@ -185,9 +191,9 @@ fn require_stock(root: &Path, source: &Source, run: &Supervisor<'_>) -> Result<(
         run.check()?;
         let text = crate::local::read_text(&root.join(name))?;
         let driver = name == "crates/etl-benchmarks/src/table_copy.rs";
-        let candidate = ["lab_", "etl_lab", "LAB", "LabBatch"]
-            .iter()
-            .any(|s| text.contains(s))
+        let candidate = text.contains("lab_")
+            || text.contains("etl_lab")
+            || PROBE_NAMES.iter().any(|s| text.contains(s))
             || driver && text.contains("notify_on_table_sync_complete");
         if !candidate {
             continue;
@@ -261,6 +267,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config.patch_sha256, Some(Digest256::of(patch)));
+        let diagnostic_key = hash(&config).unwrap();
+        let mut changed_patch = config;
+        changed_patch.patch_sha256 = Some(Digest256::of(PATCH));
+        assert_ne!(hash(&changed_patch).unwrap(), diagnostic_key);
         assert_eq!(snapshot(&stock).unwrap(), id);
         assert_ne!(snapshot(&diagnostic).unwrap(), id);
         let compile = |root: &Path, name: &str| {
