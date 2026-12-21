@@ -138,6 +138,10 @@ impl Lease<'_> {
             if ready {
                 if relay.is_some() {
                     lease.record_listener()?;
+                } else {
+                    // The native postmaster may have started shutting down
+                    // while psql returned the checked row.
+                    lease.gate()?;
                 }
                 lease.guard()?;
                 if process::finished(child)? || relay.as_ref().is_some_and(|r| !r.live()) {

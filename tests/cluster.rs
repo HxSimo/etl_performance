@@ -119,6 +119,9 @@ fn real_compose() {
     );
 }
 
+#[path = "cluster/shutdown.rs"]
+mod shutdown;
+
 #[path = "cluster/docker.rs"]
 mod docker;
 
@@ -333,6 +336,7 @@ assert os.environ['PGREQUIREAUTH']=='scram-sha-256'
 root=pathlib.Path(__file__).parent
 case=(root/'case').read_text()
 with (root/'calls').open('a') as f: print('psql',file=f)
+if (root/'stopping').exists(): (root/'late-sql').touch()
 obj=json.loads((root/'server').read_text())
 obj['settings'].update(port=sys.argv[sys.argv.index('-p')+1],data_directory=str(pathlib.Path('data').absolute()),unix_socket_directories=str(pathlib.Path('socket').absolute()))
 if case=='wrong-data': obj['settings']['data_directory']='/unrelated'
@@ -341,6 +345,11 @@ if case=='wrong-version':obj['settings']['server_version_num']='190000'
 if case=='wrong-start':obj['start_epoch_s']=1235
 if case=='slots':obj['slots']=1
 if case=='cancel-sql':os.kill(os.getppid(),15)
+if case=='handoff-stopping' and (root/'calls').read_text().count('psql')==3:
+    assert '-f' in sys.argv
+    p=pathlib.Path('data/postmaster.pid')
+    p.write_text(p.read_text().replace('ready','stopping'))
+    (root/'stopping').write_text(p.read_text().splitlines()[7])
 if case=='changed-proof' or (case=='before-signal' and (root/'calls').read_text().count('psql')==4):
     p=pathlib.Path('data/postmaster.pid')
     p.write_text(p.read_text().replace('\n1234\n','\n1235\n'))
@@ -564,6 +573,10 @@ echo $$ > "{}/active"
 }
 
 fn launch(root: &Path) -> std::process::Child {
+    launch_until(root, "active")
+}
+
+fn launch_until(root: &Path, marker: &str) -> std::process::Child {
     let mut child = Command::new(env!("CARGO_BIN_EXE_etl-performance"))
         .current_dir(root)
         .env("PGSERVICE", SECRET)
@@ -573,14 +586,14 @@ fn launch(root: &Path) -> std::process::Child {
         .spawn()
         .unwrap();
     for _ in 0..500 {
-        if root.join("active").is_file() {
+        if root.join(marker).is_file() {
             return child;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     let _ = child.kill();
     child.wait().unwrap();
-    panic!("initdb did not start")
+    panic!("test barrier {marker} not reached")
 }
 
 fn run_folder(root: &Path) -> std::path::PathBuf {

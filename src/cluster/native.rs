@@ -81,31 +81,107 @@ fn socket_inodes(pid: u32) -> Result<BTreeSet<u64>> {
         .collect())
 }
 
-fn listeners(pid: u32, port: u16, socket: &Path) -> Result<(u64, u64)> {
+#[derive(Clone, Copy)]
+pub(super) enum Purpose {
+    Sql,
+    Shutdown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Status {
+    Ready,
+    Stopping,
+}
+
+impl Purpose {
+    fn status(self, value: &str) -> Result<Status> {
+        match (self, value.trim()) {
+            (_, "ready") => Ok(Status::Ready),
+            (Self::Shutdown, "stopping") => Ok(Status::Stopping),
+            (Self::Sql, "stopping") => Err(Fault::Readiness),
+            _ => Err(Fault::Identity),
+        }
+    }
+}
+
+// Stopping may retire an endpoint, never introduce one. Unavailable
+// evidence is distinct from a positive mismatch of recorded identities.
+fn endpoint<T: Copy + Eq>(status: Status, prior: Option<T>, now: Option<T>) -> Result<Option<T>> {
+    match (status, prior, now) {
+        (_, Some(old), Some(new)) if old != new => Err(Fault::IdentityConflict),
+        (Status::Stopping, None, _) | (Status::Ready, _, None) => Err(Fault::Identity),
+        (_, old, new) => Ok(old.or(new)),
+    }
+}
+
+fn listeners(e: &mut Evidence, status: Status, pid: u32, port: u16, socket: &Path) -> Result<()> {
     let fds = socket_inodes(pid)?;
     let address = format!("0100007F:{port:04X}");
-    let tcp = fs::read_to_string("/proc/net/tcp")?;
-    let tcp = tcp
-        .lines()
-        .find_map(|line| {
-            let f = line.split_whitespace().collect::<Vec<_>>();
-            (f.get(1) == Some(&address.as_str()) && f.get(3) == Some(&"0A"))
-                .then(|| f.get(9)?.parse::<u64>().ok())?
-        })
-        .ok_or(Fault::Port)?;
-    let unix = fs::read_to_string("/proc/net/unix")?;
-    let unix = unix
-        .lines()
-        .find_map(|line| {
-            let mut f = line.split_whitespace();
-            let inode = f.nth(6)?.parse::<u64>().ok()?;
-            (Path::new(f.next()?) == socket && fds.contains(&inode)).then_some(inode)
-        })
-        .ok_or(Fault::Identity)?;
-    if !fds.contains(&tcp) || !socket.symlink_metadata()?.file_type().is_socket() {
+    let wildcard = format!("00000000:{port:04X}");
+    let mut tcp = None;
+    for line in fs::read_to_string("/proc/net/tcp")?.lines() {
+        let f = line.split_whitespace().collect::<Vec<_>>();
+        if f.get(3) != Some(&"0A") {
+            continue;
+        }
+        if f[1] == wildcard {
+            return Err(if e.listener_inode.is_some() {
+                Fault::IdentityConflict
+            } else {
+                Fault::Port
+            });
+        }
+        if f[1] == address {
+            if tcp.is_some() {
+                return Err(Fault::Port);
+            }
+            tcp = Some(f.get(9).and_then(|s| s.parse().ok()).ok_or(Fault::Port)?);
+        }
+    }
+    let mut unix = None;
+    for line in fs::read_to_string("/proc/net/unix")?.lines() {
+        let f = line.split_whitespace().collect::<Vec<_>>();
+        if f.get(3) == Some(&"00010000") && f.get(7).is_some_and(|p| Path::new(p) == socket) {
+            if unix.is_some() {
+                return Err(Fault::Identity);
+            }
+            unix = Some(f[6].parse().map_err(|_| Fault::Identity)?);
+        }
+    }
+    let file = match socket.symlink_metadata() {
+        Ok(m) if m.file_type().is_socket() && m.uid() == uid() => Some(FileId::from(&m)),
+        Ok(_) => return Err(Fault::IdentityConflict),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err.into()),
+    };
+    if status == Status::Ready && tcp.is_none() {
+        return Err(Fault::Port);
+    }
+    let listener_inode = endpoint(status, e.listener_inode, tcp)?;
+    let socket_inode = endpoint(status, e.socket_inode, unix)?;
+    let socket_file = endpoint(status, e.socket_file, file)?;
+    if tcp.is_some_and(|i| !fds.contains(&i)) || unix.is_some_and(|i| !fds.contains(&i)) {
         return Err(Fault::Identity);
     }
-    Ok((tcp, unix))
+    e.listener_inode = listener_inode;
+    e.socket_inode = socket_inode;
+    e.socket_file = socket_file;
+    Ok(())
+}
+
+fn same_process(p: &Process) -> Result<bool> {
+    match p.alive() {
+        Err(Fault::Identity) => Err(Fault::IdentityConflict),
+        result => result,
+    }
+}
+
+fn socket_present(table: &str, column: usize, inode: Option<u64>) -> Result<bool> {
+    let Some(inode) = inode else { return Ok(false) };
+    let id = inode.to_string();
+    Ok(fs::read_to_string(table)?
+        .lines()
+        .any(|line| line.split_whitespace().nth(column) == Some(id.as_str())))
 }
 
 fn cgroup(pid: u32, name: &str) -> Option<String> {
@@ -254,21 +330,20 @@ impl Lease<'_> {
         let p = e.postmaster.as_ref().ok_or(Fault::Identity)?;
         let proc = PathBuf::from(format!("/proc/{}", p.pid));
         let data = self.journal.work.join("data");
-        if !p.alive().map_err(|e| {
-            if e == Fault::Identity {
-                Fault::IdentityConflict
-            } else {
-                e
-            }
-        })? {
+        if !same_process(p)? {
             return Err(Fault::Startup);
         }
-        if FileId::from(&proc.join("exe").metadata()?)
-            != e.tools.get("postgres").ok_or(Fault::Identity)?.file
-            || !fs::read(proc.join("environ"))?
+        let environment = fs::read(proc.join("environ"))?;
+        if environment.is_empty() {
+            return Err(Fault::Identity);
+        }
+        if proc.join("ns/pid").metadata()?.ino() != fs::metadata("/proc/self/ns/pid")?.ino()
+            || FileId::from(&proc.join("exe").metadata()?)
+                != e.tools.get("postgres").ok_or(Fault::Identity)?.file
+            || !environment
                 .split(|b| *b == 0)
                 .any(|s| s == format!("ETL_PG_OWNER={}", self.journal.state.token).as_bytes())
-            || Some(control(&data)?) != e.control_id
+            || control(&data)? != e.control_id.ok_or(Fault::Identity)?
         {
             return Err(Fault::IdentityConflict);
         }
@@ -279,7 +354,7 @@ impl Lease<'_> {
         Ok(p)
     }
 
-    pub(super) fn native_gate(&mut self) -> Result<sql::Identity> {
+    pub(super) fn native_gate(&mut self, purpose: Purpose) -> Result<sql::Identity> {
         self.guard()?;
         let pid = self.postmaster()?.pid;
         let port = self.journal.state.port;
@@ -287,12 +362,18 @@ impl Lease<'_> {
         let socket = self.journal.work.join("socket");
         let pidfile = data.join("postmaster.pid");
         let meta = pidfile.symlink_metadata()?;
-        if !meta.is_file() || meta.uid() != uid() || meta.nlink() != 1 {
+        let file_id = FileId::from(&meta);
+        if !meta.is_file()
+            || meta.uid() != uid()
+            || meta.nlink() != 1
+            || self.native()?.pid_file.is_some_and(|old| old != file_id)
+        {
             return Err(Fault::IdentityConflict);
         }
         let file = crate::local::read_text(&pidfile)?;
         let lines = file.lines().collect::<Vec<_>>();
-        if lines.len() < 8 || lines[7].trim() != "ready" {
+        let status = purpose.status(lines.get(7).ok_or(Fault::Identity)?)?;
+        if status == Status::Stopping && (!self.pinned() || self.native()?.pid_file.is_none()) {
             return Err(Fault::Identity);
         }
         if lines[0] != pid.to_string()
@@ -305,20 +386,9 @@ impl Lease<'_> {
             return Err(Fault::IdentityConflict);
         }
         let socket_path = socket.join(format!(".s.PGSQL.{port}"));
-        let (tcp, unix) = listeners(pid, port, &socket_path)?;
-        let socket_meta = socket_path.symlink_metadata()?;
-        if socket_meta.uid() != uid() {
-            return Err(Fault::IdentityConflict);
-        }
         let e = self.native_mut()?;
-        if *e.pid_file.get_or_insert(FileId::from(&meta)) != FileId::from(&meta)
-            || *e.socket_file.get_or_insert(FileId::from(&socket_meta))
-                != FileId::from(&socket_meta)
-            || *e.listener_inode.get_or_insert(tcp) != tcp
-            || *e.socket_inode.get_or_insert(unix) != unix
-        {
-            return Err(Fault::IdentityConflict);
-        }
+        listeners(e, status, pid, port, &socket_path)?;
+        e.pid_file = Some(file_id);
         Ok(sql::Identity {
             data,
             socket,
@@ -352,11 +422,19 @@ impl Lease<'_> {
             PidfdFlags::empty(),
         )
         .map_err(|_| Fault::Identity)?;
+        #[cfg(test)]
+        tests::after_open(self)?;
         if self.pinned() {
-            self.gate()?;
+            let id = self.native_gate(Purpose::Shutdown)?;
+            self.check_reference(&id)?;
         } else {
+            // A foreground child can be cancelled before it has a PID file.
+            self.guard()?;
             self.postmaster()?;
         }
+        self.guard()?;
+        #[cfg(test)]
+        tests::SEND_ATTEMPTED.set(true);
         pidfd_send_signal(fd, signal).map_err(|_| Fault::Identity)
     }
 
@@ -365,7 +443,7 @@ impl Lease<'_> {
             return Ok(child.try_wait()?.is_none());
         }
         match &self.native()?.postmaster {
-            Some(p) => p.alive(),
+            Some(p) => same_process(p),
             None => Ok(false),
         }
     }
@@ -394,7 +472,11 @@ impl Lease<'_> {
             return Err(Fault::Identity);
         }
         self.native_mut()?.postmaster = Some(process);
-        self.gate()?;
+        if let Err(err) = self.gate() {
+            // Never carry an unverified candidate into the next recovery.
+            self.native_mut()?.postmaster = None;
+            return Err(err);
+        }
         self.journal.record(Phase::Releasing)
     }
 
@@ -414,10 +496,13 @@ impl Lease<'_> {
                     break;
                 }
                 self.guard()?;
-                if let Err(e) = self.signal(signal)
-                    && (e == Fault::IdentityConflict || self.running()?)
-                {
-                    return Err(e);
+                if let Err(e) = self.signal(signal) {
+                    // Reap a concurrent exit without discarding a contradiction.
+                    let running = self.running();
+                    if e == Fault::IdentityConflict || running? {
+                        return Err(e);
+                    }
+                    break;
                 }
                 remaining = if signal == Signal::KILL {
                     Duration::ZERO
@@ -433,19 +518,24 @@ impl Lease<'_> {
             }
             let data = self.journal.work.join("data");
             let socket = self.journal.work.join("socket");
-            if !absent(&data.join("postmaster.pid"))? || fs::read_dir(socket)?.next().is_some() {
-                return Err(Fault::Identity);
-            }
-            if Some(control(&data)?) != self.native()?.control_id {
+            // Check the original kernel objects even if a forced exit left
+            // files behind. A new owner of the port is never a cleanup target.
+            let e = self.native()?;
+            let descendants = self.processes_gone();
+            let tcp = socket_present("/proc/net/tcp", 9, e.listener_inode)?;
+            let unix = socket_present("/proc/net/unix", 6, e.socket_inode)?;
+            let pid_left = !absent(&data.join("postmaster.pid"))?;
+            let socket_left = fs::read_dir(socket)?.next().is_some();
+            if control(&data)? != e.control_id.ok_or(Fault::Identity)? {
                 return Err(Fault::IdentityConflict);
             }
-            if let Some(inode) = self.native()?.listener_inode
-                && fs::read_to_string("/proc/net/tcp")?
-                    .lines()
-                    .any(|l| l.split_whitespace().nth(9) == Some(&inode.to_string()))
-            {
+            if tcp {
                 return Err(Fault::Port);
             }
+            if unix || pid_left || socket_left {
+                return Err(Fault::Identity);
+            }
+            return descendants;
         }
         self.processes_gone()
     }
@@ -454,6 +544,124 @@ impl Lease<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{cell::Cell, process::Stdio};
+
+    #[test]
+    fn stopping_is_only_for_shutdown() {
+        assert_eq!(Purpose::Sql.status("stopping"), Err(Fault::Readiness));
+        assert_eq!(Purpose::Shutdown.status("stopping "), Ok(Status::Stopping));
+        for purpose in [Purpose::Sql, Purpose::Shutdown] {
+            assert_eq!(purpose.status("ready   "), Ok(Status::Ready));
+            for other in ["", "starting", "standby", "unknown"] {
+                assert_eq!(purpose.status(other), Err(Fault::Identity));
+            }
+        }
+    }
+
+    #[test]
+    fn stopping_cannot_establish_or_replace_endpoint_identity() {
+        use Status::{Ready, Stopping};
+        assert_eq!(endpoint(Ready, None, Some(1)), Ok(Some(1)));
+        assert_eq!(endpoint(Ready, Some(1), None), Err(Fault::Identity));
+        assert_eq!(endpoint(Stopping, None, Some(1)), Err(Fault::Identity));
+        assert_eq!(endpoint(Stopping, None::<u64>, None), Err(Fault::Identity));
+        assert_eq!(endpoint(Stopping, Some(1), None), Ok(Some(1)));
+        for status in [Ready, Stopping] {
+            assert_eq!(endpoint(status, Some(1), Some(1)), Ok(Some(1)));
+            assert_eq!(
+                endpoint(status, Some(1), Some(2)),
+                Err(Fault::IdentityConflict)
+            );
+        }
+    }
+
+    thread_local! {
+        static EXIT_AFTER_OPEN: Cell<bool> = const { Cell::new(false) };
+        pub(super) static SEND_ATTEMPTED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn after_open(lease: &mut Lease<'_>) -> Result<()> {
+        if EXIT_AFTER_OPEN.replace(false) {
+            let child = lease.server.as_mut().unwrap();
+            drop(child.stdin.take());
+            // waitid with NOWAIT leaves the actual reap to stop_native.
+            while !process::finished(child)? {
+                if Instant::now() >= lease.deadline {
+                    return Err(Fault::Deadline);
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exit_between_pidfd_and_recheck_is_reaped() {
+        use rustix::process::{WaitId, WaitIdOptions, waitid};
+        let dir = tempfile::tempdir().unwrap();
+        let input = crate::cluster::tests::input(dir.path());
+        let cancel = AtomicBool::new(true);
+        let mut report = check(&input, &cancel, None);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let budget = Budget {
+            deadline,
+            cancel: None,
+        };
+        let mut journal = Journal::open(&input, dir.path(), None, &mut report, budget).unwrap();
+        journal.create_work().unwrap();
+        journal.add("data", b"").unwrap();
+        journal.add("socket", b"").unwrap();
+        let data = journal.work.join("data");
+        fs::create_dir(data.join("global")).unwrap();
+        fs::write(data.join("global/pg_control"), 123u64.to_ne_bytes()).unwrap();
+        let exe = Path::new("/usr/bin/cat");
+        let server = command(exe, &data, &journal.state.token)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        journal.state.native = Some(Evidence {
+            launched: true,
+            tools: BTreeMap::from([("postgres".into(), tool(exe).unwrap())]),
+            postmaster: Process::read(server.id()).unwrap(),
+            control_id: Some(123),
+            ..Evidence::default()
+        });
+        journal.state.reference = Some(sql::Stamp {
+            system_identifier: 123,
+            started: 1234,
+        });
+        let mut lease = Lease {
+            input: &input,
+            cancel: &cancel,
+            deadline,
+            releasing: false,
+            journal,
+            server: Some(server),
+            route: None,
+            docker_root: None,
+            report: &mut report,
+        };
+        SEND_ATTEMPTED.set(false);
+        EXIT_AFTER_OPEN.set(true);
+        lease.release();
+        let mut child = lease.server.take().unwrap();
+        let reaped = waitid(
+            WaitId::Pid(Pid::from_child(&child)),
+            WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+        );
+        let exit = child.try_wait().unwrap();
+        if exit.is_none() {
+            drop(child.stdin.take());
+            child.wait().unwrap();
+        }
+        assert!(!EXIT_AFTER_OPEN.get());
+        assert!(!SEND_ATTEMPTED.get());
+        assert!(matches!(reaped, Err(rustix::io::Errno::CHILD)));
+        assert!(exit.unwrap().success());
+        assert_eq!(lease.report.cleanup, Cleanup::Released);
+        assert!(!lease.journal.work.exists());
+    }
+
     #[test]
     fn refuses_root_and_changed_credentials() {
         assert_eq!(privileges(0, 0), Err(Fault::Privilege));
@@ -471,9 +679,24 @@ mod tests {
         let sentinel = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let address = sentinel.local_addr().unwrap();
         assert!(TcpListener::bind(address).is_err());
-        assert!(listeners(std::process::id(), address.port(), &path).is_ok());
+        assert!(
+            listeners(
+                &mut Evidence::default(),
+                Status::Ready,
+                std::process::id(),
+                address.port(),
+                &path
+            )
+            .is_ok()
+        );
         let mut other = Command::new("/bin/sleep").arg("20").spawn().unwrap();
-        let result = listeners(other.id(), address.port(), &path);
+        let result = listeners(
+            &mut Evidence::default(),
+            Status::Ready,
+            other.id(),
+            address.port(),
+            &path,
+        );
         assert!(other.try_wait().unwrap().is_none());
         other.kill().unwrap();
         other.wait().unwrap();

@@ -307,7 +307,7 @@ impl<'b> Lease<'b> {
             return Err(Fault::IdentityConflict);
         }
         let proof = if self.input.bindir.is_some() {
-            self.native_gate()
+            self.native_gate(native::Purpose::Sql)
         } else {
             self.compose_gate()
         };
@@ -315,20 +315,25 @@ impl<'b> Lease<'b> {
             Err(Fault::IdentityConflict) => return Err(self.conflict(Conflict::Ownership)),
             other => other?,
         };
+        self.check_reference(&id)?;
+        if self.journal.state.reference.is_none() {
+            self.journal.state.reference = Some(id.stamp());
+            self.journal.record(self.journal.state.phase)?;
+        }
+        Ok(id)
+    }
+
+    fn check_reference(&mut self, id: &sql::Identity) -> Result<()> {
         let state = &self.journal.state;
         if state.reference.is_some_and(|old| old != id.stamp())
-            || state.server.as_ref().is_some_and(|old| !old.matches(&id))
+            || state.server.as_ref().is_some_and(|old| !old.matches(id))
         {
             return Err(self.conflict(Conflict::Independent(id.stamp())));
         }
         if id.started == 0 || id.system_identifier == 0 {
             return Err(Fault::Identity);
         }
-        if state.reference.is_none() {
-            self.journal.state.reference = Some(id.stamp());
-            self.journal.record(self.journal.state.phase)?;
-        }
-        Ok(id)
+        Ok(())
     }
 
     fn inspect(&mut self) -> Result<sql::Server> {
