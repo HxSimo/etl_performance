@@ -7,7 +7,7 @@ use etl_performance::{
         *,
     },
     outcome::{Check::*, NotApplicable as NoPersistence, *},
-    plan::{Mode, Workload},
+    plan::{Destination, Mode, Workload},
 };
 use std::path::Path;
 
@@ -32,9 +32,13 @@ fn trial() -> TrialId {
 }
 
 fn evidence() -> Measurement<DataEvidence> {
+    evidence_with_rows(1000)
+}
+
+fn evidence_with_rows(rows: u64) -> Measurement<DataEvidence> {
     Observed {
         value: DataEvidence {
-            rows: Rows(1000),
+            rows: Rows(rows),
             ordered_sha256: Digest256::of(b"ordered"),
         },
     }
@@ -271,14 +275,15 @@ fn ambiguous_batches_fresh_snapshots_and_actual_retries() {
     let mut restarted = copies.fresh().unwrap();
     assert_ne!(original.id(), restarted.id());
     assert_ne!(prepared.id(), restarted.prepare().unwrap().id());
-    let shared = SharedOperation {
-        id: OperationId::Commit(trial(), 1.try_into().unwrap()),
-        elapsed: Observed {
+    let shared = SharedOperation::new(
+        OperationId::Commit(trial(), 1.try_into().unwrap()),
+        Observed {
             value: WallNs::between(30, 60).unwrap(),
         },
-        covered_batches: BatchLinks::Observed([prepared.id(), other.id(), prepared.id()].into()),
-    };
-    let BatchLinks::Observed(links) = shared.covered_batches else {
+        BatchLinks::Observed([prepared.id(), other.id(), prepared.id()].into()),
+    )
+    .unwrap();
+    let BatchLinks::Observed(links) = shared.covered_batches() else {
         panic!()
     };
     assert_eq!(links.len(), 2);
@@ -311,4 +316,334 @@ fn digest_mismatch_and_absent_evidence_cannot_pass_even_at_equal_counts() {
         },
     };
     assert_eq!(validation.outcome(), Incorrect);
+}
+
+fn measurements(r: &mut TrialResult) -> &mut Measurements {
+    let Observed { value } = &mut r.measurements else {
+        panic!("expected the observed measurement fixture")
+    };
+    value
+}
+
+#[test]
+fn dispatch_agreement_requires_consistent_counts() {
+    let plan = smoke(Mode::Stock);
+    for (input, dispatched) in [
+        (1000, 999),
+        (1000, 1001),
+        (1000, 0),
+        (0, 0),
+        (999, 1000),
+        (999, 999),
+    ] {
+        let mut r = result();
+        r.validation.source = evidence_with_rows(input);
+        measurements(&mut r).dispatched_rows = Observed {
+            value: Rows(dispatched),
+        };
+        if input != 1000 {
+            r.validation.source_truth = Incorrect;
+        }
+        let original = r.clone();
+        assert!(
+            r.check_contract(plan.plan()).is_err(),
+            "input {input}, dispatched {dispatched}"
+        );
+        assert_eq!(r, original);
+
+        r.validation.dispatch_counts_and_input_agreement = Incorrect;
+        r.check_contract(plan.plan()).unwrap();
+        assert_eq!(r.validation.outcome(), Incorrect);
+        assert_eq!(r.execution, Execution::Succeeded);
+        round_trip(&r);
+    }
+}
+
+#[test]
+fn a_failed_dispatch_check_cannot_hide_a_contradictory_source_pass() {
+    let mut r = result();
+    r.validation.dispatch_counts_and_input_agreement = Incorrect;
+    r.validation.source = evidence_with_rows(999);
+    assert!(r.check_contract(smoke(Mode::Stock).plan()).is_err());
+}
+
+#[test]
+fn ducklake_readback_and_dispatch_are_separate_checks() {
+    let plan = Config::parse(include_str!("../plans/smoke.toml"))
+        .unwrap()
+        .resolve(
+            Path::new("/lab/plans"),
+            Overrides {
+                destination: Some(Destination::Ducklake),
+                ..Overrides::default()
+            },
+        )
+        .unwrap();
+    let mut r = result();
+    r.plan_sha256 = plan.plan().digest().clone();
+    measurements(&mut r).persisted_file_bytes = Observed {
+        value: PersistedFileBytes(457),
+    };
+    r.validation.sink = SinkValidation::Ducklake {
+        reader_sha256: Observed {
+            value: Digest256::of(b"reader"),
+        },
+        readback: evidence(),
+        durable_finish: Passed,
+        logical_types: Passed,
+        counts_and_unique_keys: Passed,
+        values_nulls_lengths_and_order: Passed,
+        eof: Passed,
+        reader_exit: Passed,
+    };
+    r.check_contract(plan.plan()).unwrap();
+    assert_eq!(r.validation.outcome(), Passed);
+    if let SinkValidation::Ducklake { readback, .. } = &mut r.validation.sink {
+        *readback = evidence_with_rows(999);
+    }
+    assert!(r.check_contract(plan.plan()).is_err());
+    let SinkValidation::Ducklake {
+        counts_and_unique_keys,
+        ..
+    } = &mut r.validation.sink
+    else {
+        unreachable!()
+    };
+    *counts_and_unique_keys = Incorrect;
+    r.check_contract(plan.plan()).unwrap();
+    assert_eq!(r.validation.outcome(), Incorrect);
+    measurements(&mut r).dispatched_rows = Observed { value: Rows(999) };
+    assert!(r.check_contract(plan.plan()).is_err());
+}
+
+#[test]
+fn missing_counts_preserve_incomplete_results_and_never_supply_a_zero() {
+    let plan = smoke(Mode::Stock);
+    let mut r = result();
+    assert_eq!(r.validation.outcome(), Passed);
+    r.check_contract(plan.plan()).unwrap();
+
+    measurements(&mut r).dispatched_rows = Unavailable {
+        reason: Missing::LostObservation,
+    };
+    assert!(r.check_contract(plan.plan()).is_err());
+    r.validation.dispatch_counts_and_input_agreement = Incomplete;
+    r.check_contract(plan.plan()).unwrap();
+    assert_eq!(r.validation.outcome(), Incomplete);
+    round_trip(&r);
+
+    r.validation.source = Unavailable {
+        reason: Missing::Censored,
+    };
+    r.validation.source_truth = Incomplete;
+    r.measurements = Unavailable {
+        reason: Missing::Censored,
+    };
+    r.check_contract(plan.plan()).unwrap();
+    assert_eq!(r.validation.outcome(), Incomplete);
+    r.validation.expected = evidence_with_rows(0);
+    assert!(r.check_contract(plan.plan()).is_err());
+}
+
+#[test]
+fn diagnostic_state_matrix() {
+    use Availability::{Available, Incompatible, NotApplicable, Unavailable, Unknown};
+    use Qualification::{Qualified, Rejected, Unassessed};
+
+    let plan = smoke(Mode::Diagnostic);
+    let mut r = result();
+    r.plan_sha256 = plan.plan().digest().clone();
+    let enabled = Activation::Enabled {
+        build_sha256: Digest256::of(b"probe"),
+        probe_settings_sha256: Digest256::of(b"settings"),
+    };
+    // Allowed qualifications for enabled, not enabled, and unknown activation.
+    let all = &[Unassessed, Qualified, Rejected][..];
+    let none = &[][..];
+    let pending = &[Unassessed][..];
+    for (availability, allowed) in [
+        (Available, [all, pending, pending]),
+        (Unavailable, [none, pending, none]),
+        (Incompatible, [none, pending, none]),
+        (Unknown, [none, pending, pending]),
+        (NotApplicable, [none, none, none]),
+    ] {
+        for (activation, allowed) in [enabled.clone(), Activation::NotEnabled, Activation::Unknown]
+            .into_iter()
+            .zip(allowed)
+        {
+            for qualification in [Unassessed, Qualified, Rejected] {
+                r.treatment = Treatment::Diagnostic {
+                    availability,
+                    activation: activation.clone(),
+                    qualification,
+                };
+                assert_eq!(
+                    r.check_contract(plan.plan()).is_ok(),
+                    allowed.contains(&qualification),
+                    "{:?}",
+                    r.treatment
+                );
+            }
+        }
+    }
+}
+
+fn observed_ns(ns: u64) -> Measurement<WallNs> {
+    Observed {
+        value: WallNs::between(0, ns).unwrap(),
+    }
+}
+
+#[test]
+fn stock_components_truncate_individually_even_if_the_sum_matches() {
+    let plan = smoke(Mode::Stock);
+    for (start, wait, valid) in [
+        (2_000_000, 3_000_000, true),
+        (2_999_999, 3_999_999, true),
+        (1_999_999, 3_000_000, false),
+        (2_000_000, 4_000_000, false),
+        (3_000_000, 2_000_000, false),
+        (100_000_000, 200_000_000, false),
+    ] {
+        let mut r = result();
+        let data = measurements(&mut r);
+        data.windows.pipeline_startup_ns = observed_ns(start);
+        data.windows.copy_wait_ns = observed_ns(wait);
+        let original = r.clone();
+        assert_eq!(
+            r.check_contract(plan.plan()).is_ok(),
+            valid,
+            "{start}, {wait}"
+        );
+        assert_eq!(r, original);
+    }
+}
+
+#[test]
+fn missing_stock_timers_do_not_hide_observed_contradictions() {
+    let plan = smoke(Mode::Stock);
+    let mut r = result();
+    let missing = Unavailable {
+        reason: Missing::LostObservation,
+    };
+    measurements(&mut r).windows.pipeline_startup_ns = missing;
+    measurements(&mut r).windows.operational_copy_ns = missing;
+    r.check_contract(plan.plan()).unwrap();
+    measurements(&mut r).windows.copy_wait_ns = observed_ns(1);
+    assert!(r.check_contract(plan.plan()).is_err());
+    measurements(&mut r).native_timers = Unavailable {
+        reason: Missing::LostObservation,
+    };
+    r.check_contract(plan.plan()).unwrap();
+    measurements(&mut r).windows.operational_copy_ns = observed_ns(1);
+    assert!(r.check_contract(plan.plan()).is_err());
+}
+
+#[test]
+fn truncated_zero_and_overflow_do_not_wrap() {
+    let plan = smoke(Mode::Stock);
+    let max_ms = u64::MAX / 1_000_000;
+    for (ms, ns, valid) in [
+        (0, 999_999, true),
+        (0, 1_000_000, false),
+        (max_ms, u64::MAX, true),
+        (max_ms + 1, u64::MAX, false),
+        (u64::MAX, u64::MAX, false),
+    ] {
+        let mut r = result();
+        let data = measurements(&mut r);
+        let timers = StockTimers {
+            pipeline_start_ms: ms,
+            copy_wait_ms: 3,
+        };
+        data.native_timers = Observed { value: timers };
+        data.windows.pipeline_startup_ns = observed_ns(ns);
+        data.windows.operational_copy_ns = timers.operational_copy();
+        assert_eq!(
+            r.check_contract(plan.plan()).is_ok(),
+            valid,
+            "{ms} ms, {ns} ns"
+        );
+    }
+}
+
+#[test]
+fn separate_diagnostic_clocks_do_not_have_to_match_stock_json() {
+    let plan = smoke(Mode::Diagnostic);
+    let mut r = result();
+    r.plan_sha256 = plan.plan().digest().clone();
+    r.treatment = Treatment::Diagnostic {
+        availability: Availability::Available,
+        activation: Activation::Enabled {
+            build_sha256: Digest256::of(b"probe"),
+            probe_settings_sha256: Digest256::of(b"settings"),
+        },
+        qualification: Qualification::Unassessed,
+    };
+    let windows = &mut measurements(&mut r).windows;
+    windows.pipeline_startup_ns = observed_ns(3_000_001);
+    windows.copy_wait_ns = observed_ns(4_000_001);
+    windows.operational_copy_ns = observed_ns(7_000_002);
+    r.check_contract(plan.plan()).unwrap();
+
+    // An explicit claim to have used the native sum is still checkable.
+    let value = WallNs::between(0, 7_000_002).unwrap();
+    let formula = Formula::RoundedStartupPlusWait;
+    for sum in [Approximate { value, formula }, Derived { value, formula }] {
+        measurements(&mut r).windows.operational_copy_ns = sum;
+        assert!(r.check_contract(plan.plan()).is_err(), "{sum:?}");
+    }
+}
+
+#[test]
+fn shared_operations_enforce_trial_ownership_across_all_operation_kinds() {
+    let owner = trial();
+    let mut copies = CopyAttempts::new(owner);
+    let mut copy = copies.fresh().unwrap();
+    let first = copy.prepare().unwrap().id();
+    let next = copies.fresh().unwrap().prepare().unwrap().id();
+    let sequence = 1.try_into().unwrap();
+    for id in [
+        OperationId::SharedWrite(owner, sequence),
+        OperationId::Transaction(owner, sequence),
+        OperationId::Commit(owner, sequence),
+        OperationId::Finalization(copy.id(), sequence),
+    ] {
+        let operation = |links| SharedOperation::new(id, observed_ns(30), links);
+        assert!(matches!(
+            operation(BatchLinks::Unknown).unwrap().covered_batches(),
+            BatchLinks::Unknown
+        ));
+        assert_eq!(
+            operation(BatchLinks::Observed([first].into()))
+                .unwrap()
+                .id(),
+            id
+        );
+        let op = operation(BatchLinks::Observed([next, first, next].into())).unwrap();
+        let BatchLinks::Observed(batches) = op.covered_batches() else {
+            panic!()
+        };
+        assert!(batches.iter().copied().eq([first, next]));
+        for foreign in [
+            TrialId {
+                run_id: 3.try_into().unwrap(),
+                ..owner
+            },
+            TrialId {
+                experiment_id: 3.try_into().unwrap(),
+                ..owner
+            },
+        ] {
+            let other = CopyAttempts::new(foreign)
+                .fresh()
+                .unwrap()
+                .prepare()
+                .unwrap()
+                .id();
+            assert!(operation(BatchLinks::Observed([other].into())).is_err());
+            assert!(operation(BatchLinks::Observed([first, other].into())).is_err());
+        }
+    }
 }

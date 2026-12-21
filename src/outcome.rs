@@ -129,7 +129,49 @@ impl Validation {
         }
     }
 
-    /// Summarizes data checks only. An incomplete read cannot clear a known mismatch.
+    /// A mismatch recorded as a failed check remains useful evidence,
+    /// even when execution succeeded.
+    fn check_counts(
+        &self,
+        planned: Rows,
+        dispatched: Option<Measurement<Rows>>,
+    ) -> Result<(), &'static str> {
+        if self.expected.value().is_some_and(|e| e.rows != planned) {
+            return Err("Expected validation count does not match the dataset.");
+        }
+        let input_mismatch =
+            matches!(&self.source, Measurement::Observed { value } if value.rows != planned);
+        if input_mismatch && self.source_truth == Check::Passed {
+            return Err("Source truth passed despite a source row count mismatch.");
+        }
+        if self.dispatch_counts_and_input_agreement == Check::Passed {
+            let observed = match dispatched {
+                Some(Measurement::Observed { value }) => Some(value),
+                _ => None,
+            };
+            if input_mismatch || observed.is_some_and(|rows| rows != planned) {
+                return Err(
+                    "Dispatch agreement passed despite conflicting input, dispatch or dataset counts.",
+                );
+            }
+            if observed.is_none() && self.outcome() == Check::Passed {
+                return Err("Successful validation requires an observed dispatch count.");
+            }
+        }
+        if let SinkValidation::Ducklake {
+            readback: Measurement::Observed { value },
+            counts_and_unique_keys: Check::Passed,
+            ..
+        } = &self.sink
+            && value.rows != planned
+        {
+            return Err("DuckLake count validation passed despite a readback row count mismatch.");
+        }
+        Ok(())
+    }
+
+    /// Summarizes the validation record alone. Check the enclosing trial
+    /// against its plan before trusting claims about external counters.
     pub fn outcome(&self) -> Check {
         let common = [
             compare_evidence(&self.expected, &self.source),
@@ -225,6 +267,42 @@ impl Treatment {
             Self::Diagnostic { .. } => Mode::Diagnostic,
         }
     }
+
+    fn check_contract(&self) -> Result<(), &'static str> {
+        let Self::Diagnostic {
+            availability,
+            activation,
+            qualification,
+        } = self
+        else {
+            return Ok(());
+        };
+        // Only an enabled treatment identifies the build and probe settings
+        // that could have been assessed in this trial.
+        match (availability, activation, qualification) {
+            (Availability::Available, Activation::Enabled { .. }, _) => Ok(()),
+            (_, Activation::Enabled { .. }, _) => {
+                Err("Enabled diagnostics require available instrumentation.")
+            }
+            (_, _, Qualification::Qualified | Qualification::Rejected) => {
+                Err("Diagnostic qualification requires an enabled treatment.")
+            }
+            (Availability::NotApplicable, _, _) => {
+                Err("Requested diagnostics cannot be inapplicable.")
+            }
+            (_, Activation::NotEnabled, Qualification::Unassessed) => Ok(()),
+            (
+                Availability::Available | Availability::Unknown,
+                Activation::Unknown,
+                Qualification::Unassessed,
+            ) => Ok(()),
+            (
+                Availability::Unavailable | Availability::Incompatible,
+                Activation::Unknown,
+                Qualification::Unassessed,
+            ) => Err("Unavailable or incompatible diagnostics must be marked not enabled."),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -266,38 +344,14 @@ impl TrialResult {
         {
             return Err("Trial does not match the planned workload, revision role or treatment.");
         }
-        if let Some(expected) = self.validation.expected.value()
-            && expected.rows.0 != u64::from(experiment.dataset.rows)
-        {
-            return Err("Expected validation count does not match the dataset.");
-        }
-        if let Treatment::Diagnostic {
-            availability,
-            activation: Activation::Enabled { .. },
-            ..
-        } = self.treatment
-            && availability != Availability::Available
-        {
-            return Err("Enabled diagnostics require available instrumentation.");
-        }
-        if let Some(data) = self.measurements.value() {
-            if experiment.mode == Mode::Stock
-                && (data.windows.sync.value().is_some()
-                    || data.windows.ready_observation_ns.value().is_some())
-            {
-                return Err("Stock FinishedCopy cannot establish SyncDone or Ready.");
-            }
-            if experiment.mode == Mode::Stock && data.windows.operational_copy_ns.value().is_some()
-            {
-                let Measurement::Observed { value: timers } = data.native_timers else {
-                    return Err("Stock COPY requires both native timing fields.");
-                };
-                if data.windows.operational_copy_ns != timers.operational_copy() {
-                    return Err(
-                        "Stock operational COPY must retain the rounded startup plus wait approximation.",
-                    );
-                }
-            }
+        self.treatment.check_contract()?;
+        let measurements = self.measurements.value();
+        self.validation.check_counts(
+            Rows(u64::from(experiment.dataset.rows)),
+            measurements.map(|m| m.dispatched_rows),
+        )?;
+        if let Some(data) = measurements {
+            data.check_timers(experiment.mode)?;
             if self.validation.destination() == Destination::Null
                 && data.persisted_file_bytes != Measurement::NotApplicable
             {

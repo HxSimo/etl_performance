@@ -159,13 +159,51 @@ pub enum OperationId {
     Finalization(CopyAttemptId, NonZeroU64),
 }
 
+impl OperationId {
+    fn trial(self) -> TrialId {
+        match self {
+            Self::SharedWrite(trial, _) | Self::Transaction(trial, _) | Self::Commit(trial, _) => {
+                trial
+            }
+            Self::Finalization(copy, _) => copy.trial,
+        }
+    }
+}
+
 pub enum BatchLinks {
     Unknown,
     Observed(BTreeSet<BatchId>),
 }
 
 pub struct SharedOperation {
-    pub id: OperationId,
+    id: OperationId,
     pub elapsed: Measurement<WallNs>,
-    pub covered_batches: BatchLinks,
+    covered_batches: BatchLinks,
+}
+
+impl SharedOperation {
+    pub fn new(
+        id: OperationId,
+        elapsed: Measurement<WallNs>,
+        covered_batches: BatchLinks,
+    ) -> Result<Self, &'static str> {
+        if let BatchLinks::Observed(batches) = &covered_batches
+            && batches.iter().any(|batch| batch.copy.trial != id.trial())
+        {
+            return Err("Shared operation and covered batches must belong to the same trial.");
+        }
+        Ok(Self {
+            id,
+            elapsed,
+            covered_batches,
+        })
+    }
+
+    pub fn id(&self) -> OperationId {
+        self.id
+    }
+
+    pub fn covered_batches(&self) -> &BatchLinks {
+        &self.covered_batches
+    }
 }

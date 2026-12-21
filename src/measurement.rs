@@ -1,5 +1,6 @@
 //! Wall clocks use aligned monotonic marks. A rounded zero is retained in
 //! the native report but cannot establish a positive interval.
+use crate::plan::Mode;
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroU64;
 
@@ -74,11 +75,13 @@ pub struct StockTimers {
 }
 
 impl StockTimers {
+    const NS_PER_MS: u64 = 1_000_000;
+
     pub fn operational_copy(self) -> Measurement<WallNs> {
         let ns = self
             .pipeline_start_ms
             .checked_add(self.copy_wait_ms)
-            .and_then(|ms| ms.checked_mul(1_000_000));
+            .and_then(|ms| ms.checked_mul(Self::NS_PER_MS));
         match ns {
             None => Measurement::Unavailable {
                 reason: Missing::Overflow,
@@ -93,6 +96,22 @@ impl StockTimers {
                 },
             },
         }
+    }
+
+    fn check_components(self, windows: &Windows) -> Result<(), &'static str> {
+        // The stock driver truncates each direct duration with as_millis().
+        // Divide the finer reading so even u64::MAX needs no widening or tolerance.
+        if let Measurement::Observed { value } = windows.pipeline_startup_ns
+            && value.0.get() / Self::NS_PER_MS != self.pipeline_start_ms
+        {
+            return Err("Stock pipeline_startup_ns contradicts pipeline_start_ms.");
+        }
+        if let Measurement::Observed { value } = windows.copy_wait_ns
+            && value.0.get() / Self::NS_PER_MS != self.copy_wait_ms
+        {
+            return Err("Stock copy_wait_ns contradicts copy_wait_ms.");
+        }
+        Ok(())
     }
 }
 
@@ -147,6 +166,48 @@ pub struct Measurements {
     pub persisted_file_bytes: Measurement<PersistedFileBytes>,
     pub dispatched_rows: Measurement<Rows>,
     pub nonempty_batches: Measurement<Batches>,
+}
+
+impl Measurements {
+    pub(crate) fn check_timers(&self, mode: Mode) -> Result<(), &'static str> {
+        let windows = &self.windows;
+        let operational = windows.operational_copy_ns;
+        if mode == Mode::Stock
+            && (windows.sync.value().is_some() || windows.ready_observation_ns.value().is_some())
+        {
+            return Err("Stock FinishedCopy cannot establish SyncDone or Ready.");
+        }
+        let Measurement::Observed { value: timers } = self.native_timers else {
+            if mode == Mode::Stock && operational.value().is_some() {
+                return Err("Stock COPY requires both native timing fields.");
+            }
+            return Ok(());
+        };
+        if mode == Mode::Stock {
+            timers.check_components(windows)?;
+        }
+        // Diagnostic clocks can be independent. An explicit native sum
+        // still carries the same truncation and inter-timer gap in both modes.
+        let uses_native_sum = matches!(
+            operational,
+            Measurement::Approximate {
+                formula: Formula::RoundedStartupPlusWait,
+                ..
+            } | Measurement::Derived {
+                formula: Formula::RoundedStartupPlusWait,
+                ..
+            }
+        );
+        if (mode == Mode::Stock || uses_native_sum)
+            && operational.value().is_some()
+            && operational != timers.operational_copy()
+        {
+            return Err(
+                "Operational COPY disagrees with the rounded native startup plus wait approximation.",
+            );
+        }
+        Ok(())
+    }
 }
 
 impl<T> Measurement<T> {
