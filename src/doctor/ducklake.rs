@@ -1,16 +1,13 @@
 use super::{Checks, check, deferred, present, skip};
 use crate::{
-    config::Resolved, environment::Requirement::Required, local::read_text,
-    outcome::Availability::*,
+    config::Resolved, environment::EXTENSIONS, local::read_text, outcome::Availability::*,
 };
 use std::env;
-
-const EXTENSIONS: [&str; 3] = ["ducklake", "icu", "postgres_scanner"];
 
 pub(super) fn inspect(checks: &mut Checks, input: &Resolved) {
     let Some(root) = &input.extensions else {
         checks.push(skip("duckdb_dependency"));
-        checks.extend(EXTENSIONS.map(|name| skip(&format!("{name}_extension_file"))));
+        checks.extend(EXTENSIONS.map(|(_, name)| skip(name)));
         checks.push(skip("ducklake_runtime"));
         return;
     };
@@ -30,11 +27,21 @@ pub(super) fn inspect(checks: &mut Checks, input: &Resolved) {
             )
         });
     checks.push(match dependency.as_deref() {
-        Some("=1.20001.0") => check("duckdb_dependency",Required,Available,
-            "Working tree declares the audited DuckDB dependency for engine 2.0.1."),
-        Some(_) => check("duckdb_dependency",Required,Incompatible,
-            "Working tree dependency differs from the audited DuckDB pin. Recheck extension requirements."),
-        None => check("duckdb_dependency",Required,Unknown,"Cannot identify the DuckDB dependency in the working tree."),
+        Some("=1.20001.0") => check(
+            "duckdb_dependency",
+            Available,
+            "Working tree declares the audited DuckDB dependency for engine 2.0.1.",
+        ),
+        Some(_) => check(
+            "duckdb_dependency",
+            Incompatible,
+            "Working tree dependency differs from the audited DuckDB pin.",
+        ),
+        None => check(
+            "duckdb_dependency",
+            Unknown,
+            "Cannot identify the DuckDB dependency in the working tree.",
+        ),
     });
 
     let platform = match env::consts::ARCH {
@@ -42,12 +49,10 @@ pub(super) fn inspect(checks: &mut Checks, input: &Resolved) {
         "aarch64" => Some("linux_arm64"),
         _ => None,
     };
-    for extension in EXTENSIONS {
-        let name = &format!("{extension}_extension_file");
+    for (extension, name) in EXTENSIONS {
         let Some(platform) = platform else {
             checks.push(check(
                 name,
-                Required,
                 Incompatible,
                 "Vendored ETL extensions require Linux x86_64 or aarch64.",
             ));
@@ -57,14 +62,12 @@ pub(super) fn inspect(checks: &mut Checks, input: &Resolved) {
         checks.push(if present(&root.join(&relative)) {
             check(
                 name,
-                Required,
                 Available,
                 "Nonempty readable extension file. Digest and loadability unverified.",
             )
         } else {
             check(
                 name,
-                Required,
                 Unavailable,
                 format!("Provide {relative} under extension_root before running offline."),
             )

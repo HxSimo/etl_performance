@@ -1,5 +1,10 @@
 //! Offline process tests. PATH, checkout, toolchains and output are private fixtures.
-use etl_performance::{environment::Environment, plan::Plan};
+use etl_performance::{
+    config::{Config, Overrides},
+    environment::{Environment, Requirement},
+    outcome::Availability,
+    plan::{Mode, Plan},
+};
 use serde_json::Value;
 use std::{
     fs,
@@ -93,6 +98,49 @@ echo "{SECRET}" >&2"#
         }
     }
 
+    fn extensions(&self) {
+        let platform = match std::env::consts::ARCH {
+            "x86_64" => "linux_amd64",
+            "aarch64" => "linux_arm64",
+            _ => panic!("unsupported extension platform"),
+        };
+        for name in ["ducklake", "icu", "postgres_scanner"] {
+            self.write(
+                &format!("extensions/2.0.1/{platform}/{name}.duckdb_extension"),
+                "fake",
+            );
+        }
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .current_dir(self.path("etl"))
+            .env_clear()
+            .env("HOME", self.path("home"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?} {output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    fn committed_checkout(&self) -> String {
+        self.native_tools();
+        self.executable("git", r#"exec git "$@""#);
+        self.git(&["init", "--template="]);
+        self.git(&["add", "."]);
+        self.git(&["commit", "-m", "Audited pins"]);
+        self.git(&["rev-parse", "HEAD"])
+    }
+
     fn command(&self) -> Command {
         let mut c = Command::new(BIN);
         c.current_dir(self.0.path())
@@ -121,12 +169,17 @@ echo "{SECRET}" >&2"#
         assert!(out.stderr.is_empty());
         serde_json::from_slice(&out.stdout).unwrap()
     }
+    fn plan(&self) -> Plan {
+        serde_json::from_value(self.json(&["plan", "test.toml"], 0)["plan"].clone()).unwrap()
+    }
+
     fn doctor(&self, code: i32) -> Environment {
         let v = self.json(&["doctor", "test.toml"], code);
         assert_eq!(v["required_checks_passed"], code == 0);
         let mut data = v["environment"].clone();
         let info: Environment = serde_json::from_value(data.clone()).unwrap();
         assert_eq!(serde_json::to_value(&info).unwrap(), data);
+        assert_eq!(info.required_checks_passed(&self.plan()), code == 0);
         data["schema_version"] = 2.into();
         assert!(serde_json::from_value::<Environment>(data).is_err());
         info
@@ -395,6 +448,17 @@ esac"#,
     let good = lab.doctor(0);
     assert_eq!(status(&good, "postgres_image"), "available");
     assert_eq!(status(&good, "postgres_runtime"), "unknown");
+    let plan = lab.plan();
+    for name in [
+        "docker",
+        "docker_compose",
+        "docker_daemon",
+        "postgres_image",
+    ] {
+        let mut partial = good.clone();
+        partial.checks.retain(|c| c.name != name);
+        assert!(!partial.required_checks_passed(&plan), "{name}");
+    }
     assert!(!lab.path("unexpected").exists());
 }
 
@@ -409,17 +473,10 @@ fn ducklake_presence_is_distinct_from_loadability() {
     let report = lab.doctor(3);
     assert_eq!(status(&report, "duckdb_dependency"), "available");
     assert_eq!(status(&report, "ducklake_extension_file"), "unavailable");
-    let platform = match std::env::consts::ARCH {
-        "x86_64" => "linux_amd64",
-        "aarch64" => "linux_arm64",
-        _ => return,
-    };
-    for name in ["ducklake", "icu", "postgres_scanner"] {
-        lab.write(
-            &format!("extensions/2.0.1/{platform}/{name}.duckdb_extension"),
-            "fake",
-        );
+    if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+        return;
     }
+    lab.extensions();
     let report = lab.doctor(0);
     assert_eq!(status(&report, "ducklake_extension_file"), "available");
     assert_eq!(status(&report, "ducklake_runtime"), "unknown");
@@ -453,4 +510,341 @@ fn tool_timeout_has_a_reason_and_preserves_partial_report() {
     let git = report.checks.iter().find(|c| c.name == "git").unwrap();
     assert!(git.detail.contains("deadline"));
     assert_eq!(status(&report, "postgres"), "available");
+}
+
+#[test]
+fn doctor_keeps_checkout_observations_separate_from_requested_revisions() {
+    let lab = Lab::new();
+    let pinned = lab.committed_checkout();
+    let inspect = |requested: &str, observed: &str| {
+        lab.write("test.toml", &NATIVE.replace("HEAD", requested));
+        let before = snapshot(&lab.path("etl"));
+        let report = lab.doctor(0);
+        assert_eq!(snapshot(&lab.path("etl")), before);
+        assert_eq!(status(&report, "checkout_toolchain"), observed);
+        assert_eq!(status(&report, "revision_build"), "unknown");
+        for name in ["checkout_toolchain", "etl_checkout_layout"] {
+            let check = report.checks.iter().find(|c| c.name == name).unwrap();
+            assert_eq!(check.requirement, Requirement::Optional);
+            assert!(check.detail.to_lowercase().contains("working tree"));
+        }
+        let revision = report
+            .checks
+            .iter()
+            .find(|c| c.name == "revision_build")
+            .unwrap();
+        assert_eq!(revision.requirement, Requirement::Deferred);
+        assert!(revision.detail.contains("unverified"));
+    };
+    assert!(lab.git(&["status", "--porcelain"]).is_empty());
+    inspect(&pinned, "available");
+
+    let new_pin = "[toolchain]\nchannel = '1.96.0'";
+    lab.write("etl/rust-toolchain.toml", new_pin);
+    inspect(&pinned, "incompatible");
+    inspect("HEAD", "incompatible");
+    lab.git(&["commit", "-am", "Different pin"]);
+    let different = lab.git(&["rev-parse", "HEAD"]);
+    assert_ne!(pinned, different);
+    inspect(&pinned, "incompatible");
+
+    lab.write("etl/rust-toolchain.toml", "[toolchain]\nchannel = '1.95.0'");
+    lab.git(&["commit", "-am", "Restore audited pin"]);
+    inspect(&different, "available");
+    inspect("absent-branch", "available");
+
+    for file in ["rust-toolchain.toml", "Cargo.toml", "Cargo.lock"] {
+        fs::remove_file(lab.path(&format!("etl/{file}"))).unwrap();
+    }
+    inspect(&pinned, "unknown");
+    let text = String::from_utf8(lab.run(&["doctor", "test.toml"], 0).stdout).unwrap();
+    assert!(text.contains("Optional  checkout_toolchain  Unknown"));
+    assert!(text.contains("Deferred  revision_build  Unknown"));
+    assert!(text.contains("Required local checks passed"));
+    fs::rename(lab.path("etl/.git"), lab.path("saved-git")).unwrap();
+    assert_eq!(status(&lab.doctor(3), "git_checkout_marker"), "unavailable");
+}
+
+#[test]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn ducklake_working_tree_dependency_is_context_for_both_requested_refs() {
+    let lab = Lab::new();
+    let pinned = lab.committed_checkout();
+    lab.extensions();
+    lab.write(
+        "test.toml",
+        &format!(
+            "{}candidate = 'absent'\ndestinations = ['ducklake']",
+            NATIVE.replace("HEAD", &pinned)
+        ),
+    );
+    lab.write(
+        "etl/Cargo.toml",
+        "[workspace.dependencies]\nduckdb = { version = '=0.0.1' }",
+    );
+    let plan = lab.plan();
+    for expected in ["incompatible", "unknown"] {
+        let report = lab.doctor(0);
+        assert_eq!(status(&report, "duckdb_dependency"), expected);
+        let dependency = report
+            .checks
+            .iter()
+            .find(|c| c.name == "duckdb_dependency")
+            .unwrap();
+        assert_eq!(dependency.requirement, Requirement::Optional);
+        assert_eq!(status(&report, "revision_build"), "unknown");
+        for name in [
+            "ducklake_extension_file",
+            "icu_extension_file",
+            "postgres_scanner_extension_file",
+        ] {
+            let mut partial = report.clone();
+            partial.checks.retain(|c| c.name != name);
+            assert!(!partial.required_checks_passed(&plan), "{name}");
+        }
+        if expected == "incompatible" {
+            fs::remove_file(lab.path("etl/Cargo.toml")).unwrap();
+        }
+    }
+}
+
+#[test]
+fn path_validation_precedes_parent_component_removal() {
+    let lab = Lab::new();
+    for dir in ["local/etl", "other/child", "other/etl", "etl"] {
+        fs::create_dir_all(lab.path(dir)).unwrap();
+    }
+    symlink("../other/child", lab.path("local/link")).unwrap();
+    symlink("missing", lab.path("local/dangling")).unwrap();
+    let ambiguous = "local/link/../etl";
+    assert_eq!(
+        lab.path(ambiguous).canonicalize().unwrap(),
+        lab.path("other/etl")
+    );
+    assert_ne!(
+        lab.path(ambiguous).canonicalize().unwrap(),
+        lab.path("local/etl")
+    );
+    lab.write("local/file", "file");
+    let absolute = lab.path(ambiguous);
+    for path in [
+        ambiguous,
+        absolute.to_str().unwrap(),
+        "local/link/../../etl",
+        "local/dangling/../etl",
+        "local/file/../etl",
+        "local/absent/../etl",
+    ] {
+        let config = NATIVE.replace("'etl'", &format!("'{path}'"));
+        lab.write("test.toml", &config);
+        assert_eq!(
+            lab.json(&["plan", "test.toml"], 2)["error"]["field"],
+            "etl_path"
+        );
+        assert!(
+            Config::parse(&config)
+                .unwrap()
+                .resolve(lab.0.path(), Overrides::default())
+                .is_err()
+        );
+    }
+    for path in ["local/link", "local/link/sub", "local/dangling"] {
+        lab.write("test.toml", &NATIVE.replace("'etl'", &format!("'{path}'")));
+        assert_eq!(
+            lab.json(&["plan", "test.toml"], 2)["error"]["field"],
+            "etl_path"
+        );
+    }
+
+    lab.executable(
+        "git",
+        &format!("touch '{}'", lab.path("unexpected").display()),
+    );
+    for (field, text) in [
+        ("pg_bindir", NATIVE.replace("'bin'", "'local/link/../bin'")),
+        (
+            "extension_root",
+            format!("{NATIVE}destinations = ['ducklake']\nextension_root = 'local/link/../ext'"),
+        ),
+        (
+            "output_root",
+            NATIVE.replace("'out'", "'local/link/../new'"),
+        ),
+    ] {
+        lab.write("test.toml", &text);
+        assert_eq!(
+            lab.json(&["doctor", "test.toml"], 2)["error"]["field"],
+            field
+        );
+    }
+    lab.write("test.toml", NATIVE);
+    let rejected = lab.json(
+        &["doctor", "test.toml", "--pg-bindir", "local/link/../bin"],
+        2,
+    );
+    assert_eq!(rejected["error"]["field"], "pg_bindir");
+    assert!(!lab.path("unexpected").exists());
+}
+
+#[test]
+fn paths_keep_the_configuration_base_and_normalize_only_real_directories() {
+    let lab = Lab::new();
+    lab.native_tools();
+    let original = lab.plan();
+    let nested = "config/plans/test.toml";
+    let absolute = lab.path("etl");
+    for path in [
+        "../../etl",
+        "../plans/../../etl",
+        absolute.to_str().unwrap(),
+    ] {
+        let text = NATIVE
+            .replace("'etl'", &format!("'{path}'"))
+            .replace("'bin'", "'../../bin'");
+        lab.write(nested, &text);
+        let value = lab.json(&["plan", nested], 0);
+        let plan: Plan = serde_json::from_value(value["plan"].clone()).unwrap();
+        assert_eq!(
+            plan.experiment().checkout_path_sha256,
+            original.experiment().checkout_path_sha256
+        );
+        assert_eq!(plan.experiment().postgres, original.experiment().postgres);
+        let doctor = lab.json(&["doctor", nested], 0);
+        assert_eq!(doctor["environment"]["plan_sha256"], plan.digest().hex());
+        assert!(!lab.path("config/plans/out").exists());
+    }
+    lab.write(
+        "test.toml",
+        &NATIVE.replace("'etl'", "'config/plans/../../etl'"),
+    );
+    assert_eq!(lab.plan().digest(), original.digest());
+    lab.write(
+        "test.toml",
+        &NATIVE
+            .replace("'etl'", "'config/../etl'")
+            .replace("'out'", "'etl/results'"),
+    );
+    assert_eq!(
+        lab.json(&["plan", "test.toml"], 2)["error"]["field"],
+        "output_root"
+    );
+
+    lab.write(
+        "test.toml",
+        &NATIVE
+            .replace("'out'", "'new/nested/out'")
+            .replace("'etl'", "'missing/checkout'"),
+    );
+    lab.plan();
+    assert_eq!(status(&lab.doctor(3), "git_checkout_marker"), "unavailable");
+    assert!(!lab.path("new").exists());
+    assert!(!lab.path("missing").exists());
+}
+
+#[test]
+fn partial_report_cannot_certify_preflight() {
+    let lab = Lab::new();
+    lab.native_tools();
+    let plan = lab.plan();
+    let complete = lab.doctor(0);
+    assert_eq!(status(&complete, "perf"), "unavailable");
+    let mut report = complete.clone();
+    report.checks.retain(|c| c.name == "platform");
+    assert_eq!(report.checks[0].requirement, Requirement::Required);
+    assert!(!report.required_checks_passed(&plan));
+    report.checks.clear();
+    assert!(!report.required_checks_passed(&plan));
+
+    let mut required_only = complete.clone();
+    required_only
+        .checks
+        .retain(|c| c.requirement == Requirement::Required);
+    let mut names: Vec<_> = required_only
+        .checks
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "c++",
+            "cargo",
+            "cc",
+            "createdb",
+            "git",
+            "git_checkout_marker",
+            "initdb",
+            "output_disk",
+            "pg_ctl",
+            "platform",
+            "postgres",
+            "psql",
+            "rustc",
+        ]
+    );
+    required_only.checks.reverse();
+    assert!(required_only.required_checks_passed(&plan));
+    for (index, check) in complete.checks.iter().enumerate() {
+        if check.requirement == Requirement::Required {
+            let mut missing = complete.clone();
+            missing.checks.remove(index);
+            assert!(!missing.required_checks_passed(&plan), "{}", check.name);
+            for downgrade in [Requirement::Optional, Requirement::Deferred] {
+                let mut changed = complete.clone();
+                changed.checks[index].requirement = downgrade;
+                assert!(!changed.required_checks_passed(&plan), "{}", check.name);
+            }
+            for status in [
+                Availability::Unavailable,
+                Availability::Incompatible,
+                Availability::Unknown,
+                Availability::NotApplicable,
+            ] {
+                let mut changed = complete.clone();
+                changed.checks[index].status = status;
+                assert!(!changed.required_checks_passed(&plan), "{}", check.name);
+            }
+        }
+        let mut duplicate = complete.clone();
+        duplicate.checks.push(check.clone());
+        assert!(!duplicate.required_checks_passed(&plan));
+        duplicate.checks[index].status = Availability::Incompatible;
+        let json = serde_json::to_vec(&duplicate).unwrap();
+        let decoded: Environment = serde_json::from_slice(&json).unwrap();
+        assert!(!decoded.required_checks_passed(&plan));
+    }
+}
+
+#[test]
+fn plan_identity_backend_destination_and_mode_define_the_report_requirements() {
+    let lab = Lab::new();
+    lab.native_tools();
+    let native = lab.doctor(0);
+    let mut wrong_mode = native.clone();
+    wrong_mode.mode = Mode::Diagnostic;
+    assert!(!wrong_mode.required_checks_passed(&lab.plan()));
+    lab.write("test.toml", &NATIVE.replace("1000", "100000"));
+    assert!(!native.required_checks_passed(&lab.plan()));
+
+    for config in [
+        NATIVE.replace(
+            "pg_bindir = 'bin'",
+            &format!(
+                "backend = 'docker'\nimage_digest = 'sha256:{}'",
+                "a".repeat(64)
+            ),
+        ),
+        format!("{NATIVE}destinations = ['null', 'ducklake']"),
+        format!("{NATIVE}mode = 'diagnostic'"),
+    ] {
+        lab.write("test.toml", &config);
+        let other = lab.plan();
+        assert!(!native.required_checks_passed(&other));
+        // Even a relabeled report is missing the selected checks or has stale roles.
+        let mut relabeled = native.clone();
+        relabeled.mode = other.experiment().mode;
+        relabeled.plan_sha256 = other.digest().clone();
+        assert!(!relabeled.required_checks_passed(&other));
+    }
 }

@@ -1,10 +1,10 @@
-//! Filesystem validation is deliberately separate from pure configuration resolution.
+//! Read-only filesystem checks for local configuration and preflight.
 use crate::config::{Config, ErrorKind, Issue, Overrides, Resolved};
 use std::{
     fs,
     io::{self, Read},
     os::unix::fs::OpenOptionsExt,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 pub(crate) fn read_text(path: &Path) -> io::Result<String> {
@@ -69,6 +69,30 @@ fn directory(path: &Path, field: &'static str) -> Result<PathBuf, Issue> {
         }
     }
     Ok(parent)
+}
+
+/// Walk the original path through its last '..' before normalization can
+/// hide a symlink, file or traversal error. The suffix may still be missing.
+pub(crate) fn check_traversal(
+    path: &Path,
+    field: &'static str,
+    relative_base: Option<&Path>,
+) -> Result<(), Issue> {
+    let Some(prefix) = path.ancestors().find(|p| p.ends_with("..")) else {
+        return Ok(());
+    };
+    // Offline plan construction can supply a virtual configuration base.
+    // Only leading parents may walk up from that base without existing inputs.
+    let leading_parents = relative_base
+        .and_then(|base| prefix.strip_prefix(base).ok())
+        .is_some_and(|suffix| suffix.components().all(|c| c == Component::ParentDir));
+    if directory(prefix, field)? != prefix && !leading_parents {
+        return Err(Issue::invalid(
+            field,
+            "A directory before '..' does not exist. Use an existing directory or simplify the path.",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn check_paths(resolved: &Resolved) -> Result<PathBuf, Issue> {

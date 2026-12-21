@@ -3,10 +3,7 @@
 use crate::{
     V1,
     config::{Issue, Resolved},
-    environment::{
-        Capability, Environment,
-        Requirement::{self, *},
-    },
+    environment::{Capability, Environment, Requirement, requirements},
     local::{check_paths, read_text},
     measurement::{Measurement, MemoryBytes, Missing},
     outcome::Availability::{self, *},
@@ -24,36 +21,36 @@ use std::{
 mod ducklake;
 mod postgres;
 
-type Checks = Vec<Capability>;
-
-fn check(
-    name: &str,
-    requirement: Requirement,
+struct Finding {
+    name: &'static str,
     status: Availability,
-    detail: impl Into<String>,
-) -> Capability {
-    Capability {
-        name: name.into(),
-        requirement,
+    detail: String,
+}
+
+type Checks = Vec<Finding>;
+
+fn check(name: &'static str, status: Availability, detail: impl Into<String>) -> Finding {
+    Finding {
+        name,
         status,
         detail: detail.into(),
     }
 }
 
-fn deferred(name: &str, detail: &str) -> Capability {
-    check(name, Deferred, Unknown, detail)
+fn deferred(name: &'static str, detail: &str) -> Finding {
+    check(name, Unknown, detail)
 }
 
-fn skip(name: &str) -> Capability {
-    check(name, Optional, NotApplicable, "Outside the selected plan.")
+fn skip(name: &'static str) -> Finding {
+    check(name, NotApplicable, "Outside the selected plan.")
 }
 
-fn failed(name: &str, requirement: Requirement, error: Failure) -> Capability {
+fn failed(name: &'static str, error: Failure) -> Finding {
     let status = match error {
         Failure::Missing | Failure::Failed => Unavailable,
         Failure::TimedOut | Failure::InvalidOutput => Unknown,
     };
-    check(name, requirement, status, error.detail())
+    check(name, status, error.detail())
 }
 
 /// Only a bounded numeric version token may cross the subprocess boundary.
@@ -71,39 +68,27 @@ fn version(output: &str, prefix: &str) -> Option<String> {
     .then(|| number.to_owned())
 }
 
-fn tool(
-    name: &str,
-    requirement: Requirement,
-    path: Option<PathBuf>,
-    prefix: &str,
-    pin: Option<&str>,
-) -> Capability {
+fn tool(name: &'static str, path: Option<PathBuf>, prefix: &str, pin: Option<&str>) -> Finding {
     let Some(path) = path else {
-        return failed(name, requirement, Failure::Missing);
+        return failed(name, Failure::Missing);
     };
     let output = match probe::run(&path, &["--version"]) {
         Ok(s) => s,
-        Err(e) => return failed(name, requirement, e),
+        Err(e) => return failed(name, e),
     };
     let Some(v) = version(&output, prefix) else {
-        return failed(name, requirement, Failure::InvalidOutput);
+        return failed(name, Failure::InvalidOutput);
     };
     if let Some(pin) = pin
         && v != pin
     {
         return check(
             name,
-            requirement,
             Incompatible,
             format!("Found {v}. Select the pinned {pin} toolchain."),
         );
     }
-    check(
-        name,
-        requirement,
-        Available,
-        format!("Reported version {v}."),
-    )
+    check(name, Available, format!("Reported version {v}."))
 }
 
 fn present(path: &Path) -> bool {
@@ -124,6 +109,22 @@ struct Toolchain {
 fn build(checks: &mut Checks, input: &Resolved) {
     let root = &input.checkout;
     let pin = input.plan().experiment().settings.toolchain();
+    let git_marker = present(&root.join(".git/HEAD")) || present(&root.join(".git"));
+    checks.push(if git_marker {
+        check(
+            "git_checkout_marker",
+            Available,
+            "Local Git checkout marker present. Requested refs remain unresolved.",
+        )
+    } else {
+        check(
+            "git_checkout_marker",
+            Unavailable,
+            "Set etl_path to a local Git checkout with a readable .git file or .git/HEAD.",
+        )
+    });
+
+    // Even HEAD can have dirty, missing or untracked working-tree files.
     let files = [
         "Cargo.toml",
         "Cargo.lock",
@@ -131,21 +132,17 @@ fn build(checks: &mut Checks, input: &Resolved) {
         "crates/etl-benchmarks/Cargo.toml",
         "crates/etl-benchmarks/src/bin/table_copy.rs",
     ];
-    let layout = (present(&root.join(".git/HEAD")) || present(&root.join(".git")))
-        && files.iter().all(|f| present(&root.join(f)));
-    checks.push(if layout {
+    checks.push(if files.iter().all(|f| present(&root.join(f))) {
         check(
             "etl_checkout_layout",
-            Required,
             Available,
-            "Local Git and ETL benchmark files present. Revision remains unresolved.",
+            "Working tree contains the ETL manifests, lockfile and table_copy source.",
         )
     } else {
         check(
             "etl_checkout_layout",
-            Required,
             Unavailable,
-            "Set etl_path to a Supabase ETL checkout containing Cargo.lock and table_copy.",
+            "Working tree lacks readable ETL manifests, lockfile or table_copy source. Check etl_path.",
         )
     });
 
@@ -156,36 +153,24 @@ fn build(checks: &mut Checks, input: &Resolved) {
     checks.push(match channel.as_deref() {
         Some(found) if found == pin => check(
             "checkout_toolchain",
-            Required,
             Available,
             format!("Working tree requests Rust {pin}."),
         ),
         Some(_) => check(
             "checkout_toolchain",
-            Required,
             Incompatible,
-            format!(
-                "Working tree differs from Rust {pin}. Check etl_path and the requested toolchain."
-            ),
+            format!("Working tree differs from the planned Rust {pin} pin."),
         ),
         None => check(
             "checkout_toolchain",
-            Required,
             Unknown,
-            "Check the local rust-toolchain.toml channel.",
+            "Cannot identify the working tree rust-toolchain.toml channel.",
         ),
     });
-    checks.push(tool(
-        "git",
-        Required,
-        probe::search("git"),
-        "git version ",
-        None,
-    ));
+    checks.push(tool("git", probe::search("git"), "git version ", None));
     for name in ["rustc", "cargo"] {
         checks.push(tool(
             name,
-            Required,
             probe::rust_tool(name, pin),
             &format!("{name} "),
             Some(pin),
@@ -198,15 +183,18 @@ fn build(checks: &mut Checks, input: &Resolved) {
         checks.push(match version {
             Ok(out) if !out.trim().is_empty() => check(
                 name,
-                Required,
                 Available,
                 "Version command succeeded. Compilation and linking remain unverified.",
             ),
-            Ok(_) => failed(name, Required, Failure::InvalidOutput),
-            Err(error) => failed(name, Required, error),
+            Ok(_) => failed(name, Failure::InvalidOutput),
+            Err(error) => failed(name, error),
         });
     }
-    checks.push(deferred("revision_build", "Verify immutable source, lock, compiler, features, allocator and driver behavior in Task 3."));
+    checks.push(deferred(
+        "revision_build",
+        "Existence and compatibility of requested revisions remain unverified. \
+         Working-tree files provide context only. Verify committed inputs and builds in Task 3.",
+    ));
     checks.push(if input.plan().experiment().mode == Mode::Diagnostic {
         deferred("instrumentation","Per-batch diagnostics requested. Build compatibility, activation and qualification are unverified.")
     } else {skip("instrumentation")});
@@ -233,7 +221,7 @@ fn reading<T>(value: Option<T>) -> Measurement<T> {
     )
 }
 
-fn host(input: &Resolved, parent: &Path) -> Environment {
+fn host(input: &Resolved, parent: &Path, checks: &mut Checks) -> Environment {
     let cpus = thread::available_parallelism().ok().map(|n| n.get() as u64);
     let mem = fs::read_to_string("/proc/meminfo")
         .ok()
@@ -241,33 +229,29 @@ fn host(input: &Resolved, parent: &Path) -> Environment {
     let disk = statvfs(parent)
         .ok()
         .and_then(|s| s.f_bavail.checked_mul(s.f_frsize));
-    let mut checks = vec![if cfg!(target_os = "linux") {
-        check("platform", Required, Available, "Linux host.")
+    checks.push(if cfg!(target_os = "linux") {
+        check("platform", Available, "Linux host.")
     } else {
-        check("platform", Required, Incompatible, "Select a Linux host.")
-    }];
+        check("platform", Incompatible, "Select a Linux host.")
+    });
     checks.push(match disk {
         None => check(
             "output_disk",
-            Required,
             Unknown,
             "Cannot read free space on the output filesystem.",
         ),
         Some(0) => check(
             "output_disk",
-            Required,
             Unavailable,
             "No available bytes. Choose another output_root.",
         ),
         Some(_) if access(parent, Access::WRITE_OK | Access::EXEC_OK).is_err() => check(
             "output_disk",
-            Required,
             Unavailable,
             "Choose a writable output parent.",
         ),
         Some(_) => check(
             "output_disk",
-            Required,
             Available,
             "Free bytes on the nearest existing output parent. No writes tested.",
         ),
@@ -282,11 +266,11 @@ fn host(input: &Resolved, parent: &Path) -> Environment {
         available_logical_cpus: reading(cpus),
         host_available_memory_bytes: reading(mem),
         output_available_disk_bytes: reading(disk),
-        checks,
+        checks: Vec::new(),
     }
 }
 
-fn hardware_counters(devices: &Path) -> Capability {
+fn hardware_counters(devices: &Path) -> Finding {
     let cpu = fs::read_dir(devices).ok().and_then(|entries| {
         for entry in entries {
             let name = entry.ok()?.file_name();
@@ -300,14 +284,12 @@ fn hardware_counters(devices: &Path) -> Capability {
     if cpu == Some(false) && cfg!(target_arch = "x86_64") {
         check(
             "hardware_counters",
-            Optional,
             Unavailable,
             "No CPU PMU exposed in sysfs. Hardware profiling is optional.",
         )
     } else {
         check(
             "hardware_counters",
-            Optional,
             Unknown,
             "Event availability and access require a separate profiling probe.",
         )
@@ -316,31 +298,37 @@ fn hardware_counters(devices: &Path) -> Capability {
 
 pub fn inspect(input: &Resolved) -> Result<Environment, Issue> {
     let ancestor = check_paths(input)?;
-    let mut report = host(input, &ancestor);
-    let checks = &mut report.checks;
-    build(checks, input);
-    postgres::inspect(checks, input);
-    ducklake::inspect(checks, input);
-    checks.push(tool(
-        "perf",
-        Optional,
-        probe::search("perf"),
-        "perf version ",
-        None,
-    ));
+    let mut checks = Vec::new();
+    let mut report = host(input, &ancestor, &mut checks);
+    build(&mut checks, input);
+    postgres::inspect(&mut checks, input);
+    ducklake::inspect(&mut checks, input);
+    checks.push(tool("perf", probe::search("perf"), "perf version ", None));
     checks.push(if probe::search("heaptrack").is_some() {
         check(
             "heaptrack_executable",
-            Optional,
             Available,
             "Found on PATH. Allocator coverage unverified.",
         )
     } else {
-        failed("heaptrack_executable", Optional, Failure::Missing)
+        failed("heaptrack_executable", Failure::Missing)
     });
     checks.push(hardware_counters(Path::new(
         "/sys/bus/event_source/devices",
     )));
+    let roles = requirements(input.plan());
+    report.checks = checks
+        .into_iter()
+        .map(|finding| Capability {
+            name: finding.name.into(),
+            requirement: roles
+                .get(finding.name)
+                .copied()
+                .unwrap_or(Requirement::Optional),
+            status: finding.status,
+            detail: finding.detail,
+        })
+        .collect();
     Ok(report)
 }
 

@@ -95,7 +95,7 @@ No execution or build verification. Use --json for all resolved settings.",
     )
 }
 
-fn human_report(report: &Environment) -> String {
+fn human_report(report: &Environment, passed: bool) -> String {
     let number = |n: Option<u64>| n.map_or_else(|| "unknown".into(), |n| n.to_string());
     let mut lines = vec![
         format!(
@@ -117,7 +117,7 @@ fn human_report(report: &Environment) -> String {
         ));
     }
     lines.push(
-        if report.required_checks_passed() {
+        if passed {
             "Required local checks passed. Deferred checks remain unverified."
         } else {
             "Required local checks failed or remain unknown."
@@ -150,7 +150,7 @@ fn execute(cli: Cli) -> Result<u8, Issue> {
     let io_error = |_| Issue::new(ErrorKind::Io, "stdout", "Cannot write the report.");
     if inspect {
         let environment = doctor::inspect(&resolved)?;
-        let passed = environment.required_checks_passed();
+        let passed = environment.required_checks_passed(resolved.plan());
         #[derive(Serialize)]
         struct Report<'a> {
             environment: &'a Environment,
@@ -164,7 +164,7 @@ fn execute(cli: Cli) -> Result<u8, Issue> {
                 required_checks_passed: passed,
                 overrides: resolved.overrides(),
             },
-            || human_report(&environment),
+            || human_report(&environment, passed),
         )
         .map_err(io_error)?;
         Ok(if passed { 0 } else { 3 })

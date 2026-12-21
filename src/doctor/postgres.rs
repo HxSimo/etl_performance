@@ -2,20 +2,13 @@ use super::{Checks, check, deferred, failed, skip, tool, version};
 use crate::{
     Digest256,
     config::{DEFAULT_BINDIR, Resolved},
-    environment::Requirement::Required,
+    environment::{DOCKER, NATIVE},
     outcome::Availability::*,
     plan::Postgres,
     probe::{self, Failure},
 };
 use std::{env, path::Path};
 
-const NATIVE: [&str; 5] = ["postgres", "initdb", "pg_ctl", "psql", "createdb"];
-const DOCKER: [&str; 4] = [
-    "docker",
-    "docker_compose",
-    "docker_daemon",
-    "postgres_image",
-];
 const SOCKET: &str = "unix:///var/run/docker.sock";
 
 fn native(checks: &mut Checks, input: &Resolved, dir: &Path) {
@@ -27,13 +20,16 @@ fn native(checks: &mut Checks, input: &Resolved, dir: &Path) {
     for name in NATIVE {
         let path = dir.join(name);
         if !trusted && probe::executable(&path) {
-            checks.push(check(name,Required,Unknown,"Custom pg_bindir is outside PATH. Explicitly select a trusted directory with --pg-bindir."));
+            checks.push(check(
+                name,
+                Unknown,
+                "Custom pg_bindir is outside PATH. Explicitly select a trusted directory with --pg-bindir.",
+            ));
             continue;
         }
         let prefix = format!("{name} (PostgreSQL) ");
         checks.push(tool(
             name,
-            Required,
             Some(path),
             &prefix,
             Some(input.plan().experiment().settings.postgres_version()),
@@ -43,18 +39,11 @@ fn native(checks: &mut Checks, input: &Resolved, dir: &Path) {
 
 fn docker(checks: &mut Checks, digest: &Digest256) {
     let path = probe::search("docker");
-    checks.push(tool(
-        "docker",
-        Required,
-        path.clone(),
-        "Docker version ",
-        None,
-    ));
+    checks.push(tool("docker", path.clone(), "Docker version ", None));
     let Some(path) = path else {
         for name in &DOCKER[1..] {
             checks.push(check(
                 name,
-                Required,
                 Unknown,
                 "Docker CLI unavailable. Check the local Docker installation.",
             ));
@@ -77,23 +66,21 @@ fn docker(checks: &mut Checks, digest: &Digest256) {
         let result = probe::run(&path, args);
         let capability = match result {
             Ok(out) => match version(out.trim_start_matches('v'), "") {
-                Some(v) => check(name, Required, Available, format!("Reported version {v}.")),
-                None => failed(name, Required, Failure::InvalidOutput),
+                Some(v) => check(name, Available, format!("Reported version {v}.")),
+                None => failed(name, Failure::InvalidOutput),
             },
             Err(Failure::Failed) if name == "docker_daemon" => check(
                 name,
-                Required,
                 Unavailable,
                 "Cannot query the local daemon at /var/run/docker.sock. Check daemon access.",
             ),
-            Err(e) => failed(name, Required, e),
+            Err(e) => failed(name, e),
         };
         let available = capability.status == Available;
         checks.push(capability);
         if name == "docker_daemon" && !available {
             checks.push(check(
                 "postgres_image",
-                Required,
                 Unknown,
                 "Local image cannot be inspected without daemon access.",
             ));
@@ -116,19 +103,17 @@ fn docker(checks: &mut Checks, digest: &Digest256) {
         {
             check(
                 "postgres_image",
-                Required,
                 Available,
                 "Pinned postgres image present locally. Server version unverified.",
             )
         }
-        Ok(_) => failed("postgres_image", Required, Failure::InvalidOutput),
+        Ok(_) => failed("postgres_image", Failure::InvalidOutput),
         Err(Failure::Failed) => check(
             "postgres_image",
-            Required,
             Unavailable,
             "Check that the pinned postgres image is already available locally.",
         ),
-        Err(e) => failed("postgres_image", Required, e),
+        Err(e) => failed("postgres_image", e),
     });
 }
 

@@ -185,8 +185,13 @@ fn local(base: &Path, field: &'static str, input: &str) -> Result<PathBuf, Issue
     {
         return Err(bad());
     }
+    let path = base.join(input);
+    if field != "output_root" {
+        let relative_base = Path::new(input).is_relative().then_some(base);
+        crate::local::check_traversal(&path, field, relative_base)?;
+    }
     let mut result = PathBuf::new();
-    for component in base.join(input).components() {
+    for component in path.components() {
         match component {
             Component::CurDir => {}
             Component::Normal(name) if field == "output_root" && name == ".git" => {
@@ -254,7 +259,8 @@ impl Config {
         toml::from_str(source).map_err(|e| parse_issue(source, e))
     }
 
-    /// Pure resolution. The caller supplies the absolute configuration directory.
+    /// Resolve against the absolute configuration directory. Parent traversal
+    /// checks existing prefixes before computing path fingerprints.
     ///
     /// ```
     /// use etl_performance::config::{Config, Overrides};
