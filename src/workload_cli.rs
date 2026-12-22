@@ -189,12 +189,17 @@ pub fn execute(command: Command, json: bool) -> Result<u8, Issue> {
 }
 
 pub fn fixture(
-    resolved: &Resolved,
-    workload: Option<PathBuf>,
-    matrix: Option<PathBuf>,
-    id: Option<String>,
+    selection: super::SelectionInput,
     json: bool,
+    run: Option<std::time::Duration>,
 ) -> Result<u8, Issue> {
+    let super::SelectionInput {
+        input,
+        workload,
+        matrix,
+        variant: id,
+    } = selection;
+    let resolved = &etl_performance::local::load_isolated(&input.path, input.overrides)?;
     use etl_performance::cluster::fixture::Preparation;
     if matrix.is_some() && id.is_none() {
         return invalid(
@@ -218,6 +223,24 @@ pub fn fixture(
             Ok(p) => p,
             Err(e) => return invalid(json, e),
         };
+    if let Some(timeout) = run {
+        let cancel = super::cancellation("run")?;
+        // This CLI process owns one trial and exits after publication. Adopt
+        // orphans so that the dedicated group can be reaped even without init.
+        rustix::process::set_child_subreaper(Some(rustix::process::Pid::INIT)).map_err(|_| {
+            Issue::new(
+                ErrorKind::Io,
+                "run",
+                "Cannot supervise orphaned driver processes.",
+            )
+        })?;
+        let trial = match program.run(&cancel, timeout) {
+            Ok(trial) => trial,
+            Err(e) => return invalid(json, e),
+        };
+        write_output(json, &trial, || trial.summary()).map_err(output_error)?;
+        return Ok(trial.exit_code());
+    }
     let cancel = super::cancellation("fixture")?;
     let report = match program.certify(&cancel) {
         Ok(report) => report,

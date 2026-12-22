@@ -93,7 +93,7 @@ pub(super) fn assert_certification(
 }
 
 pub(super) fn server(system: u64, data: &str, socket: &str, port: u16, listen: &str) -> Value {
-    serde_json::json!({"system_identifier":system.to_string(),"start_epoch_s":1234,"slots":0,
+    serde_json::json!({"system_identifier":system.to_string(),"start_epoch_s":1234,"slots":0,"active_slots":0,
         "database":{"name":"postgres","oid":5,"block_size":8192,"fixture_absent":true},
         "proof":{"pid":1,"pidfile_epoch_s":1234,"start_epoch_us":1_234_000_001},
         "settings":{"server_version":"18.7","server_version_num":"180007","data_directory":data,
@@ -210,6 +210,7 @@ prepare=scenario.exists() and '-f' in sys.argv and (root/'calls').read_text().co
 if prepare and scenario.read_text()=='invalid': obj['slots']=1
 if scenario.exists() and scenario.read_text().endswith('-cleanup') and (root/'calls').read_text().count('psql')==4:
     obj['slots']=1
+    obj['active_slots']=1
 print(json.dumps(obj),flush=True)
 if prepare:
     import time

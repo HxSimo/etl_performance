@@ -196,6 +196,10 @@ impl Proof {
         self.rows
     }
 
+    pub(crate) fn expected_sha256(&self) -> &str {
+        &self.expected_sha256
+    }
+
     pub(crate) fn observed_sha256(&self) -> &str {
         &self.observed_sha256
     }

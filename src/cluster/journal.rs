@@ -119,6 +119,10 @@ pub(super) struct State {
     pub compose: Option<compose::Evidence>,
     pub helper: Option<Process>,
     pub helper_intent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<Process>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub driver_intent: bool,
     pub server: Option<sql::Server>,
     // Omit absent additions so earlier v1 snapshots still hash identically.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -299,6 +303,18 @@ fn read(root: &Path, scope: FileId, budget: Budget<'_>) -> Result<Audit> {
 }
 
 impl Journal {
+    pub fn driver_password(&self) -> Result<String> {
+        self.validate()?;
+        let id = *self.state.entries.get("pass").ok_or(Fault::Directory)?;
+        let bytes = small_file(&self.work.join("pass"), id)?;
+        let password = std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|s| s.strip_suffix('\n'))
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or(Fault::Identity)?;
+        Ok(password.to_owned())
+    }
+
     pub fn close(self) -> Result<()> {
         self.scope_lock.unlock()
     }
@@ -405,6 +421,8 @@ impl Journal {
                     compose: None,
                     helper: None,
                     helper_intent: false,
+                    driver: None,
+                    driver_intent: false,
                     server: None,
                     reference: None,
                     conflict: None,

@@ -366,3 +366,7 @@ cargo test --release --locked --lib cluster::fixture::qualification::real_compos
 | Capacity | Separate 100,000-row variable text and mixed orders checks with a 600-second setup budget | — |
 
 The smoke and supplemental tests currently schedule 30 native and 22 Compose cycles. The separate `real_native_exploratory` and `real_compose_exploratory` tests select only the 10,000-row, 64-byte, zero-NULL coordinate by full ID. The 48-member grid remains an offline projection. The tests do not execute ETL, contact a destination, exhaust all 2³² rejection attempts or establish historical performance.
+
+## Stock Null qualification
+
+[Run one qualification](stock-null.md) with `run PLAN` and the same selection flags as `fixture`. Use `plan PLAN --workload FILE --json` to obtain the variant ID at the effective volume. A standalone preview may have different row counts and IDs. Each command resolves a new selection and owns a fresh lease. Only `run` launches ETL. A completed `fixture` report cannot authorize a connection.

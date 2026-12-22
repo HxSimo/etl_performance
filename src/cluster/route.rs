@@ -17,13 +17,22 @@ pub(crate) struct Session<'a> {
     channel: Channel<'a>,
 }
 
+enum Tick<'a, 'b> {
+    Io(Option<u64>),
+    Driver(&'a Child, &'a mut driver::Job<'b>),
+}
+
 struct Channel<'a> {
     child: &'a mut Child,
-    progress: &'a mut dyn FnMut(Option<u64>) -> Result<bool>,
+    progress: &'a mut dyn FnMut(Tick<'_, '_>) -> Result<bool>,
     remaining: usize,
 }
 
 impl Session<'_> {
+    pub(super) fn run(&mut self, job: &mut driver::Job<'_>) -> Result<()> {
+        (self.channel.progress)(Tick::Driver(self.channel.child, job)).map(|_| ())
+    }
+
     pub(super) fn close(self) -> Result<()> {
         self.channel
             .child
@@ -75,7 +84,7 @@ impl Channel<'_> {
     ) -> Result<()> {
         let mut chunk = [0; 8192];
         loop {
-            let mut advanced = (self.progress)(data)?;
+            let mut advanced = (self.progress)(Tick::Io(data))?;
             if !request.is_empty() {
                 let input = self.child.stdin.as_mut().ok_or(Fault::Transport)?;
                 match input.write(request) {
@@ -124,7 +133,7 @@ fn retry(e: &io::Error) -> bool {
     )
 }
 
-fn nonblocking(fd: impl std::os::fd::AsFd) -> Result<()> {
+pub(super) fn nonblocking(fd: impl std::os::fd::AsFd) -> Result<()> {
     let flags = fcntl_getfl(&fd).map_err(|_| Fault::Transport)?;
     fcntl_setfl(fd, flags | OFlags::NONBLOCK).map_err(|_| Fault::Transport)
 }
@@ -296,9 +305,22 @@ impl Lease<'_> {
                     None => Ok(false),
                 }
             };
+            let mut tick =
+                |lease: &mut Self, relay: &mut Option<Relay>, event: Tick<'_, '_>| match event {
+                    Tick::Io(data) => progress(lease, relay, data),
+                    Tick::Driver(control, job) => {
+                        lease.drive(job, |lease| {
+                            if process::finished(control)? {
+                                return Err(Fault::Transport);
+                            }
+                            progress(lease, relay, None).map(|_| ())
+                        })?;
+                        Ok(false)
+                    }
+                };
             let mut inspection = Channel {
                 child,
-                progress: &mut |data| progress(lease, &mut relay, data),
+                progress: &mut |event| tick(lease, &mut relay, event),
                 remaining: 256 * 1024,
             };
             let bytes = inspection.control(&[])?;
@@ -321,7 +343,7 @@ impl Lease<'_> {
                 database: verified.database.ok_or(Fault::Catalog)?,
                 channel: Channel {
                     child,
-                    progress: &mut |data| progress(lease, &mut relay, data),
+                    progress: &mut |event| tick(lease, &mut relay, event),
                     remaining,
                 },
             });

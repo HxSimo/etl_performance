@@ -3,8 +3,10 @@
 mod binary;
 mod catalog;
 mod compiler;
+mod run;
 mod stream;
 use crate::workloads::logical::Difference;
+pub use run::Trial;
 pub(super) use stream::Reader;
 use stream::{Limits, Validation};
 
@@ -337,11 +339,15 @@ impl Command<'_> {
 }
 
 trait Control {
+    fn run(&mut self, job: &mut driver::Job<'_>) -> Result<()>;
     fn copy(&mut self, command: Command<'_>, reader: &mut Reader<'_>) -> Result<()>;
     fn exchange(&mut self, command: Command<'_>) -> Result<Vec<u8>>;
 }
 
 impl Control for route::Session<'_> {
+    fn run(&mut self, job: &mut driver::Job<'_>) -> Result<()> {
+        self.run(job)
+    }
     fn copy(&mut self, command: Command<'_>, reader: &mut Reader<'_>) -> Result<()> {
         self.copy(command, reader)
     }

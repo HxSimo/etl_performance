@@ -1228,3 +1228,22 @@ fn audited_stock_and_diagnostic_postimages() {
         }
     }
 }
+
+#[test]
+fn run_rejects_a_help_compatible_substitute_before_acquisition() {
+    let lab = Lab::new();
+    lab.plan("main", "widths=[8]");
+    let build = lab.json(&[], 0);
+    assert_eq!(build["build"]["builds"][0]["mode"], "stock");
+    let output = Command::new(BIN)
+        .current_dir(lab.0.path())
+        .args(["run", "plan.toml", "--json"])
+        .output()
+        .unwrap();
+    let trial = check(output, 3);
+    assert_eq!(trial["stage"], "build");
+    assert_eq!(trial["build_error"]["kind"], "unsupported_revision");
+    assert_eq!(trial["observation"], "not_started");
+    assert_eq!(trial["passed"], false);
+    assert!(!lab.path(".etl-pg").exists());
+}

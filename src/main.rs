@@ -27,7 +27,7 @@ use std::{
     version,
     about,
     bin_name = "etl-performance",
-    after_help = "No experiment is executed. Exit 0 for success, 1 for I/O errors, 2 for invalid input, 3 for failed prerequisite checks or build or cluster preparation."
+    after_help = "Only run executes a trial. Exit 0 for success, 1 for I/O errors, 2 for invalid input, 3 for failed checks or execution."
 )]
 struct Cli {
     /// Emit one JSON document, including on input errors.
@@ -53,18 +53,14 @@ enum Action {
     /// Inspect local prerequisites offline without starting services.
     Doctor(Input),
     /// Prepare, certify and release exactly one source without ETL.
-    Fixture {
+    Fixture(SelectionInput),
+    /// Run one certified stock table_copy qualification against Null.
+    Run {
         #[command(flatten)]
-        input: Input,
-        /// Replace the plan widths with a source recipe or suite.
-        #[arg(long, conflicts_with_all = ["matrix", "width"], value_name = "FILE")]
-        workload: Option<PathBuf>,
-        /// Select a matrix by file and full variant ID.
-        #[arg(long, conflicts_with = "width", value_name = "FILE")]
-        matrix: Option<PathBuf>,
-        /// Full SHA-256 ID from workload inspect.
-        #[arg(long, value_name = "ID")]
-        variant: Option<String>,
+        selection: SelectionInput,
+        /// Separate build deadline in seconds.
+        #[arg(long, default_value = "7200")]
+        build_timeout_s: std::num::NonZeroU32,
     },
     /// Provision, verify and release one isolated cluster without ETL.
     Cluster {
@@ -82,6 +78,21 @@ enum Action {
         #[arg(long, default_value = "7200")]
         build_timeout_s: std::num::NonZeroU32,
     },
+}
+
+#[derive(clap::Args)]
+struct SelectionInput {
+    #[command(flatten)]
+    input: Input,
+    /// Replace the plan widths with a source recipe or suite.
+    #[arg(long, conflicts_with_all = ["matrix", "width"], value_name = "FILE")]
+    workload: Option<PathBuf>,
+    /// Select a matrix by file and full variant ID.
+    #[arg(long, conflicts_with = "width", value_name = "FILE")]
+    matrix: Option<PathBuf>,
+    /// Full SHA-256 ID resolved for this plan and effective row count.
+    #[arg(long, value_name = "ID")]
+    variant: Option<String>,
 }
 
 #[derive(clap::Args)]
@@ -286,14 +297,16 @@ fn execute(cli: Cli) -> Result<u8, Issue> {
             return workload_cli::with_plan(file, &resolved, cli.json);
         }
         Action::Workload(command) => return workload_cli::execute(command, cli.json),
-        Action::Fixture {
-            input,
-            workload,
-            matrix,
-            variant,
+        Action::Fixture(selection) => return workload_cli::fixture(selection, cli.json, None),
+        Action::Run {
+            selection,
+            build_timeout_s,
         } => {
-            let resolved = local::load_isolated(&input.path, input.overrides)?;
-            return workload_cli::fixture(&resolved, workload, matrix, variant, cli.json);
+            return workload_cli::fixture(
+                selection,
+                cli.json,
+                Some(Duration::from_secs(build_timeout_s.get().into())),
+            );
         }
         Action::Doctor(i) => (i, true),
         Action::Cluster { input, recover } => {

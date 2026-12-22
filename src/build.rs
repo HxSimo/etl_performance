@@ -3,6 +3,7 @@
 mod cargo;
 mod diagnostic;
 pub(crate) mod process;
+pub(crate) mod stock;
 mod tools;
 
 use crate::{
@@ -476,6 +477,15 @@ pub fn prepare<'a>(
     cancel: &AtomicBool,
     timeout: Duration,
 ) -> Result<Report<'a>> {
+    prepare_inner(input, cancel, timeout, None)
+}
+
+fn prepare_inner<'a>(
+    input: &'a Resolved,
+    cancel: &AtomicBool,
+    timeout: Duration,
+    required: Option<&str>,
+) -> Result<Report<'a>> {
     let deadline = Instant::now()
         .checked_add(timeout)
         .ok_or_else(|| Error::new(Kind::Timeout, "Invalid build deadline."))?;
@@ -489,6 +499,13 @@ pub fn prepare<'a>(
     let revisions = with_workspace(&cache, cancel, deadline, |run| {
         revision::resolve(input, run)
     })?;
+    if let Some(commit) = required
+        && !matches!(revisions.as_slice(), [rev] if rev.commit == commit && rev.request.role == RevisionRole::Primary)
+    {
+        return Err(Error::unsupported(
+            "Unsupported stock table_copy report contract.",
+        ));
+    }
     // Serialize local publishers, including two independent A/A preparations.
     let lock = File::open(&cache)?;
     loop {

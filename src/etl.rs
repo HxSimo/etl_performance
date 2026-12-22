@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env,
+    os::unix::process::CommandExt,
     path::Path,
 };
 
@@ -338,6 +339,7 @@ pub(crate) fn verify_help(exe: &Path, run: &Supervisor<'_>) -> Result<()> {
     let help = |args: &[&str]| {
         run.text(
             command(exe, run.dir)
+                .arg0("table_copy")
                 .env("HOME", run.dir.join("home"))
                 .args(args),
             Error::new(

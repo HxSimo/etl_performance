@@ -182,6 +182,7 @@ fn historical_typed_v1_digests() {
         assert_eq!(p.rows(), 1000);
         assert_eq!(p.key_sum.as_deref(), Some("500500"));
         assert_eq!(p.expected_sha256, hex);
+        assert_eq!(p.expected_sha256(), hex);
         assert_eq!(p.observed_sha256(), hex);
     }
 }

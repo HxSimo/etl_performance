@@ -73,6 +73,8 @@ pub(super) struct Server {
     system_identifier: String,
     start_epoch_s: u64,
     slots: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active_slots: Option<u64>,
     settings: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub database: Option<Database>,
@@ -90,7 +92,20 @@ pub(super) struct Database {
     pub fixture_absent: bool,
 }
 
+#[derive(Serialize, Clone, Copy)]
+pub(super) struct Slots {
+    pub active: u64,
+    pub inactive: u64,
+}
+
 impl Server {
+    pub fn slot_counts(&self) -> Option<Slots> {
+        let active = self.active_slots?;
+        Some(Slots {
+            active,
+            inactive: self.slots.checked_sub(active)?,
+        })
+    }
     pub fn stamp(&self) -> Option<SqlStamp> {
         Some(SqlStamp {
             system_identifier: self.system_identifier.parse().ok()?,
@@ -147,6 +162,7 @@ pub(super) fn psql(host: &str, port: u16) -> Vec<String> {
         'proof',json_build_object('pid',fields[1]::integer,'pidfile_epoch_s',fields[2]::bigint,
             'start_epoch_us',(extract(epoch from pg_postmaster_start_time()) * 1000000)::bigint),
         'slots',(select count(*) from pg_replication_slots),
+        'active_slots',(select count(*) from pg_replication_slots where active),
         'database',json_build_object('name',datname,'oid',oid::bigint,
             'block_size',current_setting('block_size')::bigint,
             'fixture_absent',NOT EXISTS (SELECT FROM pg_class WHERE relname='fixture')
@@ -219,7 +235,7 @@ pub(super) fn verify(mut server: Server, id: &Identity, prior: Option<&Server>) 
     {
         return Err(Fault::WrongVersion);
     }
-    if server.slots != 0 {
+    if server.slots != 0 || server.active_slots.is_some_and(|n| n != 0) {
         return Err(Fault::Slots);
     }
     for (name, value) in TUNING.iter().copied().chain([

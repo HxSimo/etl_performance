@@ -75,6 +75,8 @@ The [risk assessment](11-risk-assessment.md) maps to the following work. See the
 - **Tests** — Fake child hangs, floods output, exits before report, reports malformed fields, retries, emits a secret or leaves a descendant. In separate single- and multi-batch Null diagnostics, correlate COPY stream reception, observable pending time, PostgreSQL text decode, batch construction, dispatch and completion by attempt and batch ID.
 - **Deliverables** — Child supervisor, Null adapter, report decoder, sample sanitized run bundle.
 
+**1E.1 implementation, qualification pending.** [The stock Null runner](../stock-null.md) covers a single selected source, the live handoff, child supervision, stock measurements, independent slot inspection and atomic result publication. The synthetic report exercises the decoder. The exit criterion still requires two successful real runs in the same backend. A source-only check or simulated child cannot satisfy it. Separate diagnostic trials and internal attempt, partition and batch correlations remain pending for 1E.2.
+
 ## 7 · Add DuckLake and independent readback
 
 - **Objective** — Verify persisted values before accepting timings.

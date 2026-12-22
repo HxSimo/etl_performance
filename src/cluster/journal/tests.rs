@@ -82,6 +82,8 @@ impl History {
                 compose: None,
                 helper: None,
                 helper_intent: false,
+                driver: None,
+                driver_intent: false,
                 server: None,
                 reference: None,
                 conflict: None,

@@ -167,6 +167,9 @@ struct Mock {
     requests: Vec<String>,
 }
 impl Control for Mock {
+    fn run(&mut self, _: &mut driver::Job<'_>) -> Result<()> {
+        panic!("unexpected driver")
+    }
     fn copy(&mut self, _: Command<'_>, _: &mut Reader<'_>) -> Result<()> {
         panic!("no data read expected")
     }
@@ -709,5 +712,198 @@ fn simulated_live_handoff_and_commit() {
                     .contains("1000 rows · encoding 1 · SHA-256 51da7e07")
             );
         }
+    }
+}
+
+#[test]
+#[ignore = "uses a disposable foreground test process, Unix socket and loopback listener"]
+fn simulated_stock_trial_preserves_late_failures() {
+    use std::os::unix::fs::PermissionsExt;
+    const CASE: &str = "LAB_STOCK_TEST_CASE";
+    if let Some(root) = std::env::var_os(CASE) {
+        let root = Path::new(&root);
+        let bin = root.join("bin");
+        let input = local::resolve_file(
+            &root.join("plan.toml"),
+            Overrides {
+                pg_bindir: Some("bin".into()),
+                ..Overrides::default()
+            },
+        )
+        .unwrap();
+        let selection = Selection::resolve(Source::PlanWidths, Some(input.plan())).unwrap();
+        let program = Preparation::compile(&input, &selection)
+            .unwrap()
+            .program(None)
+            .unwrap();
+        let mut out = driver::Observation::default();
+        let mut doc = json!({"kind":"simulation","benchmark_sample":false});
+        let action = fs::read_to_string(bin.join("scenario")).unwrap();
+        let exe = bin.join(if action == "copy-launch" {
+            "missing"
+        } else {
+            "driver"
+        });
+        let report = program
+            .attempt(
+                &AtomicBool::new(false),
+                driver::Launch::Double(&exe),
+                &mut out,
+                &mut doc,
+            )
+            .unwrap();
+        run::finish(&mut doc, &report, &out);
+        let trial = run::publish(
+            tempfile::tempdir_in(root).unwrap().keep(),
+            &root.join(&action),
+            doc,
+            out.raw.as_deref(),
+        );
+        fs::write(root.join("exit"), trial.exit_code().to_string()).unwrap();
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let bin = simulator::fixture_bin(root);
+    let plan = root.join("plan.toml");
+    fs::write(&plan, include_str!("../../../plans/smoke.toml")).unwrap();
+    let input = local::resolve_file(
+        &plan,
+        Overrides {
+            pg_bindir: Some("bin".into()),
+            ..Overrides::default()
+        },
+    )
+    .unwrap();
+    let exe = bin.join("driver");
+    fs::write(&exe,format!(r#"#!/usr/bin/python3
+import sys, pathlib, os
+root=pathlib.Path(__file__).parent
+case=(root/'scenario').read_text()
+assert sys.argv[1]=='run'
+options=dict(zip(sys.argv[2::2],sys.argv[3::2]))
+assert options['--host']=='127.0.0.1' and options['--port']==pathlib.Path('../data/postmaster.pid').read_text().splitlines()[3]
+assert options['--password']==pathlib.Path('../pass').read_text().strip()
+assert options['--publication-name']=='bench_pub' and options['--table-ids']=='42'
+assert options['--expected-row-count']=='1000' and options['--destination']=='null'
+assert all(not k.startswith(('PG','RUST','ETL_LAB')) for k in os.environ)
+sql=(root/'commands').read_text()
+assert 'copy_complete' in sql and 'finished' not in sql
+with (root/'invocations').open('a') as f: print('called',file=f)
+if case=='copy-secret':
+    pathlib.Path(options['--report-path']).write_text(options['--password']+'\n')
+else:
+    pathlib.Path(options['--report-path']).write_text('{}\n')
+if case=='copy-fail-cleanup': sys.exit(7)
+"#,driver::tests::example())).unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+    for (action, stage, primary, rc) in [
+        ("copy-stale", "catalog", None, 3),
+        ("copy-edit", "read", None, 3),
+        ("copy-launch", "handoff", Some("launch"), 3),
+        ("copy-secret", "handoff", Some("sensitive_report"), 3),
+        ("copy-fail-cleanup", "handoff", Some("exit"), 3),
+        ("copy-commit-error", "commit", None, 3),
+        ("copy-extra", "close", None, 3),
+        ("copy-exit", "close", None, 3),
+        ("copy-cleanup", "close", None, 3),
+        ("copy-ok", "close", None, 0),
+    ] {
+        simulator::scenario(&bin, action);
+        fs::write(bin.join("invocations"), "").unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(CASE, root)
+            .args([
+                "--ignored",
+                "--exact",
+                "cluster::fixture::tests::simulated_stock_trial_preserves_late_failures",
+            ])
+            .output()
+            .unwrap();
+        assert!(child.status.success(), "{action}");
+        let target = root.join(action);
+        let doc: Value =
+            serde_json::from_slice(&fs::read(target.join("result.json")).unwrap()).unwrap();
+        let fixture = &doc["fixture"];
+        let cluster = &fixture["cluster"];
+        assert_eq!(fixture["stage"], stage, "{action}: {}", doc["driver"]);
+        assert_eq!(
+            doc["driver"]["primary"],
+            json!(primary),
+            "{action}: {cluster}"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("exit")).unwrap(),
+            rc.to_string(),
+            "{action}: {cluster}"
+        );
+        assert_eq!(doc["passed"], rc == 0);
+        assert_eq!(doc["benchmark_sample"], false);
+        assert_eq!(doc["publication"], "published");
+        let calls = fs::read_to_string(bin.join("invocations"))
+            .unwrap()
+            .lines()
+            .count();
+        assert_eq!(
+            calls,
+            usize::from(!matches!(
+                action,
+                "copy-stale" | "copy-edit" | "copy-launch"
+            ))
+        );
+        if calls == 1 {
+            assert_eq!(doc["driver"]["process"]["group_released"], true)
+        }
+        if action.ends_with("-cleanup") {
+            assert_eq!(cluster["slots_at_release"]["active"], 1);
+            assert_eq!(cluster["failures"][0]["resource"], "slots");
+            let cancelled = AtomicBool::new(false);
+            assert_eq!(
+                super::super::check(&input, &cancelled, None).error,
+                Some(Fault::PendingRecovery)
+            );
+            let recovered = super::super::check(&input, &cancelled, cluster["run_id"].as_str());
+            assert_eq!(recovered.cleanup, Cleanup::Released);
+            assert_eq!(json!(recovered)["original_error"], cluster["error"]);
+        } else {
+            assert_eq!(cluster["cleanup"], "released", "{action}")
+        }
+        assert_eq!(
+            target.join("upstream.json").exists(),
+            calls == 1 && action != "copy-secret"
+        );
+        if action == "copy-ok" {
+            assert_eq!(doc["validation"]["completion"], "passed");
+            assert_eq!(doc["handoff"]["validation"], fixture["validation"]);
+        }
+    }
+}
+
+#[test]
+fn atomic_publication_never_replaces_a_result_or_hides_a_primary_error() {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("existing");
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("marker"), "original").unwrap();
+    for (stage, status, expected) in [
+        ("complete", "succeeded", "publication"),
+        ("driver", "failed", "driver"),
+    ] {
+        let staging = tempfile::tempdir_in(root.path()).unwrap().keep();
+        let doc = json!({"status":status,"passed":status=="succeeded","stage":stage});
+        let trial = run::publish(staging.clone(), &target, doc, None);
+        assert_eq!(trial.exit_code(), 1);
+        assert_eq!(json!(trial)["stage"], expected);
+        assert_eq!(json!(trial)["passed"], false);
+        assert_eq!(json!(trial)["publication"], "failed");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(staging.join("result.json")).unwrap())
+                .unwrap(),
+            json!(trial)
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("marker")).unwrap(),
+            "original"
+        );
     }
 }

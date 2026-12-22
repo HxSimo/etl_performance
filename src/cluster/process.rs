@@ -191,6 +191,11 @@ impl Lease<'_> {
     }
 
     pub(super) fn helpers_gone(&self) -> Result<()> {
+        if let Some(driver) = &self.journal.state.driver
+            && (driver.alive()? || !driver::group_gone(driver.pid))
+        {
+            return Err(Fault::Driver);
+        }
         if let Some(helper) = &self.journal.state.helper
             && helper.alive()?
         {

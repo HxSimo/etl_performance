@@ -1,5 +1,6 @@
 //! One local PostgreSQL lease. Provisioning has no TrialResult or timing sample.
 mod compose;
+mod driver;
 pub mod fixture;
 mod journal;
 mod native;
@@ -34,6 +35,7 @@ pub(crate) enum Fault {
     Cancelled,
     Deadline,
     Directory,
+    Driver,
     DiskLow,
     DiskUnknown,
     Helper,
@@ -107,6 +109,8 @@ pub struct Report {
     #[serde(skip_serializing_if = "Option::is_none")]
     finalization_error: Option<Fault>,
     server: Option<sql::Server>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slots_at_release: Option<sql::Slots>,
     native: Option<native::Evidence>,
     compose: Option<compose::Evidence>,
     docker_storage: Space,
@@ -384,7 +388,12 @@ impl<'b> Lease<'b> {
     fn verify(&mut self, bytes: &[u8], id: &sql::Identity) -> Result<sql::Server> {
         let server: sql::Server = serde_json::from_slice(bytes).map_err(|_| Fault::Identity)?;
         let observed = server.stamp();
-        match sql::verify(server, id, self.journal.state.server.as_ref()) {
+        let slots = server.slot_counts();
+        let checked = sql::verify(server, id, self.journal.state.server.as_ref());
+        if self.releasing && matches!(checked, Ok(_) | Err(Fault::Slots)) {
+            self.report.slots_at_release = slots;
+        }
+        match checked {
             Err(Fault::IdentityConflict) => Err(self.conflict(Conflict::Sql(observed))),
             Ok(server) => {
                 let db = server.database.as_ref().ok_or(Fault::Catalog)?;
@@ -585,6 +594,7 @@ pub(crate) fn with_cluster(
         failures: Vec::new(),
         finalization_error: None,
         server: None,
+        slots_at_release: None,
         native: None,
         compose: None,
         docker_storage: Space::default(),
