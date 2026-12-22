@@ -1,0 +1,9 @@
+format_version = 1
+
+[suite]
+files = [
+  "../workloads/reference/narrow.toml",
+  "../matrices/bytea-smoke.toml",
+  "../workloads/application/ecommerce_orders.toml",
+  "../workloads/historical/int4-array.toml",
+]

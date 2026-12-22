@@ -1,0 +1,33 @@
+format_version = 1
+
+[dataset]
+name = "arrays"
+version = 1
+family = "component"
+rows = 100000
+seed = 42
+
+[[dataset.columns]]
+name = "id"
+type = "BIGINT"
+generator = "sequence"
+start = 1
+step = 1
+primary_key = true
+
+[[dataset.columns]]
+name = "numbers"
+type = "INT4[]"
+generator = "array"
+min_length = 0
+max_length = 8
+element_null_ratio = 0.25
+
+[[dataset.columns]]
+name = "labels"
+type = "TEXT[]"
+generator = "array"
+min_length = 0
+max_length = 4
+element_null_ratio = 0.5
+null_ratio = 0.1

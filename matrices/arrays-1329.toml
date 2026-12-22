@@ -1,0 +1,7 @@
+format_version = 1
+
+[workload]
+file = "../workloads/historical/int4-array.toml"
+
+[matrix.columns.payload]
+length = [8, 32, 128]

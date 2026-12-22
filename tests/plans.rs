@@ -27,6 +27,10 @@ fn stock_smoke_and_reference_grid() {
     assert_eq!(e.destinations, [Destination::Null]);
     assert_eq!(e.child_timeout_s.get(), 600);
     let reference = resolve(REFERENCE, Overrides::default());
+    assert_eq!(
+        reference.plan().digest().hex(),
+        "a61613616db2be8a9779591c2328246bec07c24ee13a41e9aee61cc8f226b583"
+    );
     let e = reference.plan().experiment();
     assert_eq!(e.dataset.scale, Scale::Reference);
     assert_eq!(e.destinations.len() * e.dataset.widths.len(), 8);

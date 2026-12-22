@@ -1,0 +1,23 @@
+format_version = 1
+
+[dataset]
+name = "text"
+version = 1
+family = "component"
+rows = 100000
+seed = 42
+
+[[dataset.columns]]
+name = "id"
+type = "BIGINT"
+generator = "sequence"
+start = 1
+step = 1
+primary_key = true
+
+[[dataset.columns]]
+name = "payload"
+type = "TEXT"
+generator = "variable_text"
+min_bytes = 0
+max_bytes = 512

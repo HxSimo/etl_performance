@@ -1,0 +1,22 @@
+format_version = 1
+
+[dataset]
+name = "heavy"
+version = 1
+family = "reference"
+rows = 100000
+
+[[dataset.columns]]
+name = "id"
+type = "BIGINT"
+generator = "sequence"
+start = 1
+step = 1
+primary_key = true
+
+[[dataset.columns]]
+name = "payload"
+type = "TEXT"
+generator = "variable_text"
+size_bytes = 8192
+content = "cyclic"

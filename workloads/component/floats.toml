@@ -1,0 +1,30 @@
+format_version = 1
+
+[dataset]
+name = "floats"
+version = 1
+family = "component"
+rows = 100000
+seed = 42
+
+[[dataset.columns]]
+name = "id"
+type = "BIGINT"
+generator = "sequence"
+start = 1
+step = 1
+primary_key = true
+
+[[dataset.columns]]
+name = "single"
+type = "REAL"
+generator = "uniform"
+min = -16777216
+max = 16777216
+
+[[dataset.columns]]
+name = "double_value"
+type = "DOUBLE PRECISION"
+generator = "uniform"
+min = -9007199254740992
+max = 9007199254740992

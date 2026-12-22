@@ -1,0 +1,24 @@
+format_version = 1
+
+[dataset]
+name = "bytea"
+version = 1
+family = "component"
+rows = 100000
+seed = 42
+
+[[dataset.columns]]
+name = "id"
+type = "BIGINT"
+generator = "sequence"
+start = 1
+step = 1
+primary_key = true
+
+[[dataset.columns]]
+name = "payload"
+type = "BYTEA"
+generator = "binary"
+nullable = true
+size_bytes = 1024
+null_ratio = 0.10

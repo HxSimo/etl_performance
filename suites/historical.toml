@@ -1,0 +1,7 @@
+format_version = 1
+
+[suite]
+files = [
+  "../matrices/bytea-1312.toml",
+  "../matrices/arrays-1329.toml",
+]

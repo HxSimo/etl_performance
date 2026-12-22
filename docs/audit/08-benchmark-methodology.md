@@ -37,6 +37,8 @@ from public.fixture;
 
 No RNG for values. Define generator version, SQL hash, N and width, seed = null. For order use a recorded seed (proposal 1329) and save the complete precomputed schedule, independent of generator randomness. Predictable adjacent integers favor compression. Add high-entropy values, negative bounds, null and empty lists and nullable elements as separate correctness or sensitivity fixtures with their own versioned generators. Never mix controls into the main series.
 
+Phase 1D.1 preserves these four shapes. The [offline source catalog and oracle](../workloads.md) define additional, explicitly selected controls and their identities.
+
 ## Sequence per trial
 
 1. **Preflight.** Verify SHA, clean export or private worktree, lockfile, release profile, allocator, features, extension hashes, free space and minimum privileges. Save OS, CPU frequency policy if visible, VM status, timing source, environment allowlist and tool versions. Build both binaries first. Do not build, profile or run another trial during timing.

@@ -1,0 +1,11 @@
+format_version = 1
+
+[workload]
+file = "../workloads/component/text.toml"
+
+[overrides.columns.payload]
+min_bytes = 256
+max_bytes = 256
+
+[matrix.columns.payload]
+content = ["repeated", "dispersed"]

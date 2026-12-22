@@ -1,3 +1,5 @@
+mod workload_cli;
+
 use clap::{
     Parser, Subcommand,
     error::{ContextKind, ErrorKind as ClapError},
@@ -38,7 +40,16 @@ struct Cli {
 #[derive(Subcommand)]
 enum Action {
     /// Resolve and validate a TOML experiment without executing it.
-    Plan(Input),
+    Plan {
+        #[command(flatten)]
+        input: Input,
+        /// Inspect a source file alongside this v1 plan, replacing its implicit widths.
+        #[arg(long, conflicts_with = "width", value_name = "FILE")]
+        workload: Option<PathBuf>,
+    },
+    /// List or preview local source recipes without starting any helper.
+    #[command(subcommand)]
+    Workload(workload_cli::Command),
     /// Inspect local prerequisites offline without starting services.
     Doctor(Input),
     /// Provision, verify and release one isolated cluster without ETL.
@@ -249,7 +260,18 @@ fn build_report(
 
 fn execute(cli: Cli) -> Result<u8, Issue> {
     let (input, inspect) = match cli.command {
-        Action::Plan(i) => (i, false),
+        Action::Plan {
+            input,
+            workload: None,
+        } => (input, false),
+        Action::Plan {
+            input,
+            workload: Some(file),
+        } => {
+            let resolved = local::load(&input.path, input.overrides)?;
+            return workload_cli::with_plan(file, &resolved, cli.json);
+        }
+        Action::Workload(command) => return workload_cli::execute(command, cli.json),
         Action::Doctor(i) => (i, true),
         Action::Cluster { input, recover } => {
             let input = if recover.is_some() {

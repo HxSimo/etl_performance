@@ -1,0 +1,37 @@
+format_version = 1
+
+[dataset]
+name = "temporal"
+version = 1
+family = "component"
+rows = 100000
+seed = 42
+
+[[dataset.columns]]
+name = "id"
+type = "BIGINT"
+generator = "sequence"
+start = 1
+step = 1
+primary_key = true
+
+[[dataset.columns]]
+name = "calendar"
+type = "DATE"
+generator = "time_sequence"
+start = "2000-02-29"
+step_days = 1
+
+[[dataset.columns]]
+name = "wall"
+type = "TIMESTAMP"
+generator = "time_sequence"
+start = "2024-01-01T00:00:00.123456"
+step_us = -1
+
+[[dataset.columns]]
+name = "created_at"
+type = "TIMESTAMPTZ"
+generator = "time_sequence"
+start = "2024-01-01T00:00:00Z"
+step_us = 1000000

@@ -1,0 +1,70 @@
+format_version = 1
+
+[dataset]
+name = "ecommerce_orders"
+version = 1
+family = "application"
+rows = 100000
+seed = 42
+
+[[dataset.columns]]
+name = "id"
+type = "UUID"
+generator = "deterministic_uuid"
+primary_key = true
+
+[[dataset.columns]]
+name = "customer_id"
+type = "UUID"
+generator = "foreign_reference"
+cardinality = 10000
+distribution = "uniform"
+
+[[dataset.columns]]
+name = "created_at"
+type = "TIMESTAMPTZ"
+generator = "time_sequence"
+start = "2024-01-01T00:00:00Z"
+step_us = 1000000
+
+[[dataset.columns]]
+name = "status"
+type = "TEXT"
+generator = "choice"
+values = ["pending", "paid", "shipped", "cancelled"]
+weights = [10, 40, 45, 5]
+
+[[dataset.columns]]
+name = "total_amount"
+type = "NUMERIC(12,2)"
+generator = "uniform"
+min = "1.00"
+max = "10000.00"
+
+[[dataset.columns]]
+name = "currency"
+type = "TEXT"
+generator = "choice"
+values = ["EUR", "USD", "BRL"]
+
+[[dataset.columns]]
+name = "metadata"
+type = "JSONB"
+generator = "nested_json"
+depth = 3
+size_bytes = 512
+
+[[dataset.columns]]
+name = "notes"
+type = "TEXT"
+generator = "variable_text"
+min_bytes = 10
+max_bytes = 2048
+null_ratio = 0.30
+
+[[dataset.columns]]
+name = "updated_at"
+type = "TIMESTAMPTZ"
+generator = "time_sequence"
+start = "2024-01-01T00:01:00Z"
+step_us = 1000000

@@ -61,3 +61,4 @@ mod etl;
 pub mod local;
 mod probe;
 mod revision;
+pub mod workloads;

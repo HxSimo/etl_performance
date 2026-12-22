@@ -8,7 +8,10 @@ use std::{
 };
 
 pub(crate) fn read_text(path: &Path) -> io::Result<String> {
-    const LIMIT: u64 = 1024 * 1024;
+    read_bounded(path, 1024 * 1024)
+}
+
+pub(crate) fn read_bounded(path: &Path, limit: u64) -> io::Result<String> {
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
@@ -17,8 +20,8 @@ pub(crate) fn read_text(path: &Path) -> io::Result<String> {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let mut text = String::new();
-    file.take(LIMIT + 1).read_to_string(&mut text)?;
-    if text.len() as u64 > LIMIT {
+    file.take(limit + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > limit {
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(text)
@@ -52,7 +55,8 @@ pub fn load_recovery(path: &Path, overrides: Overrides) -> Result<Resolved, Issu
     Ok(input)
 }
 
-fn resolve_file(path: &Path, overrides: Overrides) -> Result<Resolved, Issue> {
+/// Read and validate plan inputs without checking resource availability.
+pub fn resolve_file(path: &Path, overrides: Overrides) -> Result<Resolved, Issue> {
     let bad = |_| {
         Issue::new(
             ErrorKind::Io,

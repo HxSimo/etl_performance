@@ -1,0 +1,10 @@
+format_version = 1
+
+[workload]
+file = "../workloads/application/ecommerce_orders.toml"
+
+[matrix.columns.metadata]
+depth = [1, 3, 5]
+
+[matrix.columns.notes]
+null_ratio = [0.0, 0.3, 0.9]

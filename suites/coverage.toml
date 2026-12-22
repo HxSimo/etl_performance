@@ -1,0 +1,29 @@
+format_version = 1
+
+[suite]
+files = [
+  "../workloads/application/analytics.toml",
+  "../workloads/application/ecommerce_orders.toml",
+  "../workloads/application/events.toml",
+  "../workloads/application/iot.toml",
+  "../workloads/application/messages.toml",
+  "../workloads/application/payments.toml",
+  "../workloads/application/saas.toml",
+  "../workloads/component/arrays.toml",
+  "../workloads/component/bytea.toml",
+  "../workloads/component/decimals.toml",
+  "../workloads/component/documents.toml",
+  "../workloads/component/floats.toml",
+  "../workloads/component/integers.toml",
+  "../workloads/component/temporal.toml",
+  "../workloads/component/text.toml",
+  "../workloads/component/uuid.toml",
+  "../workloads/historical/text-array.toml",
+  "../workloads/reference/heavy.toml",
+  "../workloads/reference/key-only.toml",
+  "../workloads/reference/narrow.toml",
+  "../workloads/reference/wide.toml",
+  "../matrices/text-fixed.toml",
+  "../matrices/bytea-1312.toml",
+  "../matrices/arrays-1329.toml",
+]

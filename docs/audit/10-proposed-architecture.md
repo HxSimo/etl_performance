@@ -104,6 +104,10 @@ The proposed `run PLAN` will resolve local commits to full SHAs, disallow arbitr
 - Record independent hashes for build identity (commit, tree, lock, features, patches, compiler, flags, allocator, binary), workload (generator, source schema and values, settings), treatment (stock, export or diagnostics, probe set, filters and sampling settings), backend and effective resources, execution host and analysis recipe. A/B allows the declared revision and resulting changes in binary identity. Surface dependency drift and forbid a causal single-change claim when builds differ beyond that change. A/A requires exact binary equality. Reject mixed backends or treatments in revision comparisons. Record nuisance IDs such as random ports separately.
 - Compatibility evidence per revision includes metadata, actual build, CLI signature, report fixtures, recognized units, terminal predicate, supported metric set and smoke results. For example, CLI `ducklake` becomes JSON `duck_lake` in [09](09-feasibility-experiments.md). Keep this mapping explicit. Reject semantic uncertainty. Optional missing fields retain a reason. Missing required fields fail the trial. A patch must satisfy [07](07-instrumentation.md) before being enabled.
 
+## Offline source inspection · implemented
+
+[Phase 1D.1](../workloads.md) adds `workload list`, `workload inspect FILE --plan PLAN` and `plan PLAN --workload FILE`. Source selections are separate from v1 plan serialization. The validated variant carries ordered columns, data seed and effective scale. Previewing counts requires no checkout or service.
+
 ## Offline build preparation · implemented
 
 Run from the Lab root with trusted local code. Cargo build scripts and the resulting binary's help parser execute as the invoking user. The private directory isolates build inputs and outputs. Use a separate security sandbox for untrusted code.

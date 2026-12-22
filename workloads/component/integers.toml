@@ -1,0 +1,36 @@
+format_version = 1
+
+[dataset]
+name = "integers"
+version = 1
+family = "component"
+rows = 100000
+seed = 42
+
+[[dataset.columns]]
+name = "id"
+type = "BIGINT"
+generator = "sequence"
+start = 1
+step = 1
+primary_key = true
+
+[[dataset.columns]]
+name = "small"
+type = "INT2"
+generator = "uniform"
+min = -32768
+max = 32767
+
+[[dataset.columns]]
+name = "fixed"
+type = "INT4"
+generator = "constant"
+value = -2147483648
+
+[[dataset.columns]]
+name = "large"
+type = "BIGINT"
+generator = "uniform"
+min = -9223372036854775808
+max = 9223372036854775807

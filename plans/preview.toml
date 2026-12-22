@@ -1,0 +1,11 @@
+# Offline projection only. Neither revision is resolved against a checkout.
+schema_version = 1
+etl_path = "../../etl"
+revision = "baseline"
+candidate = "candidate"
+output_root = "preview-output"
+exploratory = true
+rows = 1000000
+destinations = ["null", "ducklake"]
+pairs = 10
+warmups = 2

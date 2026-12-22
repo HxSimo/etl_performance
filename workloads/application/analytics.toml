@@ -1,0 +1,191 @@
+format_version = 1
+
+[dataset]
+name = "analytics"
+version = 1
+family = "application"
+rows = 100000
+seed = 42
+
+[[dataset.columns]]
+name = "id"
+type = "BIGINT"
+generator = "sequence"
+start = 1
+step = 1
+primary_key = true
+
+[[dataset.columns]]
+name = "created_at"
+type = "TIMESTAMPTZ"
+generator = "time_sequence"
+start = "2024-01-01T00:00:00Z"
+step_us = 1000000
+
+[[dataset.columns]]
+name = "dim_1"
+type = "INT4"
+generator = "uniform"
+min = 1
+max = 10
+
+[[dataset.columns]]
+name = "dim_2"
+type = "INT4"
+generator = "uniform"
+min = 1
+max = 100
+
+[[dataset.columns]]
+name = "dim_3"
+type = "INT4"
+generator = "uniform"
+min = 1
+max = 1000
+
+[[dataset.columns]]
+name = "dim_4"
+type = "INT4"
+generator = "uniform"
+min = 1
+max = 10000
+
+[[dataset.columns]]
+name = "dim_5"
+type = "INT4"
+generator = "uniform"
+min = 1
+max = 100000
+
+[[dataset.columns]]
+name = "dim_6"
+type = "INT4"
+generator = "uniform"
+min = 1
+max = 1000000
+
+[[dataset.columns]]
+name = "dim_7"
+type = "INT4"
+generator = "uniform"
+min = 1
+max = 10000000
+
+[[dataset.columns]]
+name = "dim_8"
+type = "INT4"
+generator = "uniform"
+min = 1
+max = 100000000
+
+[[dataset.columns]]
+name = "metric_1"
+type = "DOUBLE PRECISION"
+generator = "uniform"
+min = -10000
+max = 10000
+
+[[dataset.columns]]
+name = "metric_2"
+type = "DOUBLE PRECISION"
+generator = "uniform"
+min = -10000
+max = 10000
+
+[[dataset.columns]]
+name = "metric_3"
+type = "DOUBLE PRECISION"
+generator = "uniform"
+min = -10000
+max = 10000
+
+[[dataset.columns]]
+name = "metric_4"
+type = "DOUBLE PRECISION"
+generator = "uniform"
+min = -10000
+max = 10000
+
+[[dataset.columns]]
+name = "metric_5"
+type = "DOUBLE PRECISION"
+generator = "uniform"
+min = -10000
+max = 10000
+
+[[dataset.columns]]
+name = "metric_6"
+type = "DOUBLE PRECISION"
+generator = "uniform"
+min = -10000
+max = 10000
+
+[[dataset.columns]]
+name = "metric_7"
+type = "DOUBLE PRECISION"
+generator = "uniform"
+min = -10000
+max = 10000
+
+[[dataset.columns]]
+name = "metric_8"
+type = "DOUBLE PRECISION"
+generator = "uniform"
+min = -10000
+max = 10000
+
+[[dataset.columns]]
+name = "metric_9"
+type = "DOUBLE PRECISION"
+generator = "uniform"
+min = -10000
+max = 10000
+
+[[dataset.columns]]
+name = "metric_10"
+type = "DOUBLE PRECISION"
+generator = "uniform"
+min = -10000
+max = 10000
+
+[[dataset.columns]]
+name = "metric_11"
+type = "DOUBLE PRECISION"
+generator = "uniform"
+min = -10000
+max = 10000
+
+[[dataset.columns]]
+name = "metric_12"
+type = "DOUBLE PRECISION"
+generator = "uniform"
+min = -10000
+max = 10000
+
+[[dataset.columns]]
+name = "metric_13"
+type = "DOUBLE PRECISION"
+generator = "uniform"
+min = -10000
+max = 10000
+
+[[dataset.columns]]
+name = "metric_14"
+type = "DOUBLE PRECISION"
+generator = "uniform"
+min = -10000
+max = 10000
+
+[[dataset.columns]]
+name = "metric_15"
+type = "DOUBLE PRECISION"
+generator = "uniform"
+min = -10000
+max = 10000
+
+[[dataset.columns]]
+name = "metric_16"
+type = "DOUBLE PRECISION"
+generator = "uniform"
+min = -10000
+max = 10000

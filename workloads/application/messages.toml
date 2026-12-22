@@ -1,0 +1,45 @@
+format_version = 1
+
+[dataset]
+name = "messages"
+version = 1
+family = "application"
+rows = 100000
+seed = 42
+
+[[dataset.columns]]
+name = "id"
+type = "BIGINT"
+generator = "sequence"
+start = 1
+step = 1
+primary_key = true
+
+[[dataset.columns]]
+name = "sender"
+type = "UUID"
+generator = "foreign_reference"
+cardinality = 10000
+distribution = "uniform"
+
+[[dataset.columns]]
+name = "created_at"
+type = "TIMESTAMPTZ"
+generator = "time_sequence"
+start = "2024-01-01T00:00:00Z"
+step_us = 1000000
+
+[[dataset.columns]]
+name = "body"
+type = "TEXT"
+generator = "variable_text"
+min_bytes = 0
+max_bytes = 1024
+
+[[dataset.columns]]
+name = "attachment"
+type = "BYTEA"
+generator = "binary"
+min_bytes = 128
+max_bytes = 8192
+null_ratio = 0.9

@@ -1,0 +1,239 @@
+format_version = 1
+
+[dataset]
+name = "wide"
+version = 1
+family = "reference"
+rows = 100000
+
+[[dataset.columns]]
+name = "id"
+type = "BIGINT"
+generator = "sequence"
+start = 1
+step = 1
+primary_key = true
+
+[[dataset.columns]]
+name = "measure_01"
+type = "INT4"
+generator = "sequence"
+start = 1
+step = 1
+
+[[dataset.columns]]
+name = "measure_02"
+type = "INT4"
+generator = "sequence"
+start = 2
+step = 1
+
+[[dataset.columns]]
+name = "measure_03"
+type = "INT4"
+generator = "sequence"
+start = 3
+step = 1
+
+[[dataset.columns]]
+name = "measure_04"
+type = "INT4"
+generator = "sequence"
+start = 4
+step = 1
+
+[[dataset.columns]]
+name = "measure_05"
+type = "INT4"
+generator = "sequence"
+start = 5
+step = 1
+
+[[dataset.columns]]
+name = "measure_06"
+type = "INT4"
+generator = "sequence"
+start = 6
+step = 1
+
+[[dataset.columns]]
+name = "measure_07"
+type = "INT4"
+generator = "sequence"
+start = 7
+step = 1
+
+[[dataset.columns]]
+name = "measure_08"
+type = "INT4"
+generator = "sequence"
+start = 8
+step = 1
+
+[[dataset.columns]]
+name = "measure_09"
+type = "INT4"
+generator = "sequence"
+start = 9
+step = 1
+
+[[dataset.columns]]
+name = "measure_10"
+type = "INT4"
+generator = "sequence"
+start = 10
+step = 1
+
+[[dataset.columns]]
+name = "measure_11"
+type = "INT4"
+generator = "sequence"
+start = 11
+step = 1
+
+[[dataset.columns]]
+name = "measure_12"
+type = "INT4"
+generator = "sequence"
+start = 12
+step = 1
+
+[[dataset.columns]]
+name = "measure_13"
+type = "INT4"
+generator = "sequence"
+start = 13
+step = 1
+
+[[dataset.columns]]
+name = "measure_14"
+type = "INT4"
+generator = "sequence"
+start = 14
+step = 1
+
+[[dataset.columns]]
+name = "measure_15"
+type = "INT4"
+generator = "sequence"
+start = 15
+step = 1
+
+[[dataset.columns]]
+name = "measure_16"
+type = "INT4"
+generator = "sequence"
+start = 16
+step = 1
+
+[[dataset.columns]]
+name = "measure_17"
+type = "INT4"
+generator = "sequence"
+start = 17
+step = 1
+
+[[dataset.columns]]
+name = "measure_18"
+type = "INT4"
+generator = "sequence"
+start = 18
+step = 1
+
+[[dataset.columns]]
+name = "measure_19"
+type = "INT4"
+generator = "sequence"
+start = 19
+step = 1
+
+[[dataset.columns]]
+name = "measure_20"
+type = "INT4"
+generator = "sequence"
+start = 20
+step = 1
+
+[[dataset.columns]]
+name = "measure_21"
+type = "INT4"
+generator = "sequence"
+start = 21
+step = 1
+
+[[dataset.columns]]
+name = "measure_22"
+type = "INT4"
+generator = "sequence"
+start = 22
+step = 1
+
+[[dataset.columns]]
+name = "measure_23"
+type = "INT4"
+generator = "sequence"
+start = 23
+step = 1
+
+[[dataset.columns]]
+name = "measure_24"
+type = "INT4"
+generator = "sequence"
+start = 24
+step = 1
+
+[[dataset.columns]]
+name = "measure_25"
+type = "INT4"
+generator = "sequence"
+start = 25
+step = 1
+
+[[dataset.columns]]
+name = "measure_26"
+type = "INT4"
+generator = "sequence"
+start = 26
+step = 1
+
+[[dataset.columns]]
+name = "measure_27"
+type = "INT4"
+generator = "sequence"
+start = 27
+step = 1
+
+[[dataset.columns]]
+name = "measure_28"
+type = "INT4"
+generator = "sequence"
+start = 28
+step = 1
+
+[[dataset.columns]]
+name = "measure_29"
+type = "INT4"
+generator = "sequence"
+start = 29
+step = 1
+
+[[dataset.columns]]
+name = "measure_30"
+type = "INT4"
+generator = "sequence"
+start = 30
+step = 1
+
+[[dataset.columns]]
+name = "measure_31"
+type = "INT4"
+generator = "sequence"
+start = 31
+step = 1
+
+[[dataset.columns]]
+name = "measure_32"
+type = "INT4"
+generator = "sequence"
+start = 32
+step = 1

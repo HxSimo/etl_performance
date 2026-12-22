@@ -1,0 +1,41 @@
+format_version = 1
+
+[dataset]
+name = "payments"
+version = 1
+family = "application"
+rows = 100000
+seed = 42
+
+[[dataset.columns]]
+name = "id"
+type = "UUID"
+generator = "deterministic_uuid"
+primary_key = true
+
+[[dataset.columns]]
+name = "account"
+type = "UUID"
+generator = "foreign_reference"
+cardinality = 10000
+distribution = "uniform"
+
+[[dataset.columns]]
+name = "amount"
+type = "NUMERIC(18,4)"
+generator = "uniform"
+min = "-99999999999.9999"
+max = "99999999999.9999"
+
+[[dataset.columns]]
+name = "currency"
+type = "TEXT"
+generator = "choice"
+values = ["EUR", "USD", "BRL"]
+
+[[dataset.columns]]
+name = "created_at"
+type = "TIMESTAMPTZ"
+generator = "time_sequence"
+start = "2024-01-01T00:00:00Z"
+step_us = 1000000

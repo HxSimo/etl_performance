@@ -1,0 +1,44 @@
+format_version = 1
+
+[dataset]
+name = "iot"
+version = 1
+family = "application"
+rows = 100000
+seed = 42
+
+[[dataset.columns]]
+name = "id"
+type = "BIGINT"
+generator = "sequence"
+start = 1
+step = 1
+primary_key = true
+
+[[dataset.columns]]
+name = "sampled_at"
+type = "TIMESTAMPTZ"
+generator = "time_sequence"
+start = "2024-01-01T00:00:00Z"
+step_us = 250000
+
+[[dataset.columns]]
+name = "sensor"
+type = "UUID"
+generator = "foreign_reference"
+cardinality = 128
+distribution = "uniform"
+
+[[dataset.columns]]
+name = "temperature"
+type = "REAL"
+generator = "uniform"
+min = -10240
+max = 20480
+
+[[dataset.columns]]
+name = "pressure"
+type = "DOUBLE PRECISION"
+generator = "uniform"
+min = 100000
+max = 500000

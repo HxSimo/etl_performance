@@ -1,0 +1,21 @@
+format_version = 1
+
+[dataset]
+name = "int4_array"
+version = 1
+family = "historical"
+rows = 100000
+
+[[dataset.columns]]
+name = "id"
+type = "BIGINT"
+generator = "sequence"
+start = 1
+step = 1
+primary_key = true
+
+[[dataset.columns]]
+name = "payload"
+type = "INT4[]"
+generator = "array"
+length = 8

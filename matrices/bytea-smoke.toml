@@ -1,0 +1,10 @@
+format_version = 1
+
+[workload]
+file = "../workloads/component/bytea.toml"
+
+[overrides.columns.payload]
+size_bytes = 256
+
+[matrix.columns.payload]
+null_ratio = [0.1, 0.9]
