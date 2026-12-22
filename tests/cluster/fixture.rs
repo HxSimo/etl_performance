@@ -5,7 +5,48 @@ use etl_performance::{
     local,
     workloads::{Selection, Source},
 };
-use std::sync::atomic::AtomicBool;
+use std::{
+    io::Write,
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
+};
+
+// The simulated client announces its PID only after consuming the quit
+// command. Keep a second writer in the test process, with no orphan helper.
+fn hold_stdout(root: &Path, action: &str, cancel: &AtomicBool) -> fs::File {
+    use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let pause = || {
+        assert!(Instant::now() < deadline, "writer handshake timed out");
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    let pid = loop {
+        if let Some(pid) = fs::read_to_string(root.join("bin").join(action))
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .and_then(Pid::from_raw)
+        {
+            break pid;
+        }
+        pause();
+    };
+    let mut pipe = fs::OpenOptions::new()
+        .write(true)
+        .open(format!("/proc/{}/fd/1", pid.as_raw_nonzero()))
+        .unwrap();
+    fs::write(root.join(format!("bin/{action}-ready")), "").unwrap();
+    let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+    while waitid(WaitId::Pid(pid), options).unwrap().is_none() {
+        pause();
+    }
+    match action {
+        "writer-byte" => pipe.write_all(b"!").unwrap(),
+        "writer-cancel" => cancel.store(true, Ordering::Release),
+        "writer-timeout" => (),
+        _ => unreachable!(),
+    }
+    pipe
+}
 
 fn prepare(root: &Path, docker: bool) -> Value {
     let input = local::resolve_file(
@@ -31,24 +72,28 @@ fn prepare(root: &Path, docker: bool) -> Value {
         assert!(p.load_sql().len() > 100_000);
     }
     let cancel = AtomicBool::new(false);
+    let action = fs::read_to_string(root.join("bin/scenario")).unwrap_or_default();
     let doc = std::thread::scope(|scope| {
-        if fs::read_to_string(root.join("bin/scenario"))
-            .as_deref()
-            .ok()
-            == Some("cancel")
-        {
+        let writer = action
+            .starts_with("writer-")
+            .then(|| scope.spawn(|| hold_stdout(root, &action, &cancel)));
+        if action == "cancel" {
             scope.spawn(|| {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-                while std::time::Instant::now() < deadline {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while Instant::now() < deadline {
                     if fs::metadata(root.join("bin/commands")).unwrap().len() > 0 {
                         break;
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    std::thread::sleep(Duration::from_millis(5));
                 }
-                cancel.store(true, std::sync::atomic::Ordering::Release);
+                cancel.store(true, Ordering::Release);
             });
         }
-        p.prepare(&cancel).unwrap()
+        let doc = p.prepare(&cancel).unwrap();
+        if let Some(writer) = writer {
+            drop(writer.join().unwrap());
+        }
+        doc
     });
     serde_json::to_value(doc).unwrap()
 }
@@ -77,12 +122,17 @@ fn simulated_native_stage_failures() {
         ("cancel", "load", "cancelled"),
         ("vacuum", "vacuum", "transport"),
         ("publication", "publication", "transport"),
+        ("unfinished", "handoff", "transport"),
         ("late", "close", "transport"),
+        ("stderr-overflow", "close", "transport"),
+        ("writer-byte", "close", "transport"),
+        ("writer-timeout", "close", "deadline"),
+        ("writer-cancel", "close", "cancelled"),
     ] {
         plan(
             root,
-            if action == "timeout" {
-                "setup_timeout_s=3"
+            if action.ends_with("timeout") {
+                "setup_timeout_s=3\nwidths=[8]"
             } else {
                 "widths=[8]"
             },
@@ -96,18 +146,26 @@ fn simulated_native_stage_failures() {
         assert_eq!(report["error"], error, "{action}: {report}");
         assert_eq!(report["passed"], false);
         assert_eq!(report["cleanup"], "released");
-        assert_eq!(doc["catalog"].is_object(), action == "late");
+        let evidence = root.join(report["evidence"].as_str().unwrap());
+        assert!(evidence.join("release.json").is_file());
+        assert!(!evidence.join("work").exists());
+        assert!(report["failures"].as_array().unwrap().is_empty());
+        assert!(report.get("finalization_error").is_none());
+        assert_eq!(doc["catalog"].is_object(), stage == "close");
         let sql = fs::read_to_string(bin.join("commands")).unwrap();
         assert_eq!(sql.is_empty(), action == "invalid");
         assert_eq!(
             sql.contains("VACUUM"),
-            matches!(action, "vacuum" | "publication" | "late")
+            matches!(stage, "vacuum" | "publication" | "handoff" | "close")
         );
         assert_eq!(
             sql.contains("CREATE PUBLICATION"),
-            matches!(action, "publication" | "late")
+            matches!(stage, "publication" | "handoff" | "close")
         );
-        assert_eq!(sql.contains("pg_publication_tables"), action == "late");
+        assert_eq!(
+            sql.contains("pg_publication_tables"),
+            matches!(stage, "handoff" | "close")
+        );
         if action == "transaction" {
             assert_eq!(report["sqlstate"], "23505");
         }

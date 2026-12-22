@@ -53,10 +53,19 @@ Use [example A](../matrices/bytea-size-null.toml) for a Cartesian product or [ex
 
 A matrix has a `[workload]` table with a single `file`. Use `[overrides]` or `[matrix]` for rows, and `[overrides.columns.NAME]` or `[matrix.columns.NAME]` for generation parameters. Fixed properties take one value. Axes take nonempty lists, including lists of lists for `weights` and `values`. For example, `weights = [[1,1,1,1],[10,40,45,5]]` is one axis. Each property can appear in at most one role. Structure, key, generator, seed and explicit nullable constraints stay fixed. Preserve the recipe's fixed or ranged length syntax when overriding it.
 
-- Rows use the first available value in `matrix.rows`, `overrides.rows`, plan rows and `dataset.rows`. Smoke requires 1,000 and reference requires 100,000 for every combination. A v1 exploratory plan still requires a default above 100,000. Offline exploration can cross smaller and larger N. Real preparation must recheck scale and resource limits for the chosen variant.
+- Rows use the first available value in `matrix.rows`, `overrides.rows`, plan rows and `dataset.rows`. Smoke requires 1,000 and reference requires 100,000 for every combination. An incompatible coordinate rejects the entire selection. Explicit exploration accepts any valid positive count for both the plan and the resolved variant. Row, width, generator, SQL, storage and time limits still apply.
 - Column parameters use axis, fixed override, declared value, then generator default. Recompute nullability and validate all interactions after merging. Any invalid combination rejects the selection with its coordinates. No rows or derived TOML files are written.
 - Rows are outermost. Remaining axes sort by normalized `columns.name.parameter` path. Lists retain their order. The last axis advances fastest. Every group records normalized axes, fixed values, original recipe parameters and fully defaulted base columns. Each variant points to its one-based group and gives coordinates, rows and source, seed, sort key, effective columns and bounds. `schema_changed` compares with the base schema.
 - The [v1 plan](audit/10-proposed-architecture.md) remains independently serializable. `plan PLAN --workload FILE` adds a sibling workload report. An explicit selection supersedes widths for source resolution. Combining a file with explicit `--width`, or CLI `--rows` with matrix or override rows, fails. Without a new selection, plan widths apply. The sole legacy adapter pins two ordinary recipe documents for compatibility with [08](audit/08-benchmark-methodology.md). Width 0 yields BIGINT key i and INT4 payload i. Widths 8, 32 and 128 yield ordered INT4 arrays [i, …, i+W−1], lower bound 1. Both columns are required and seed is null. Smoke defaults to 8. The 32-column payload is selected by its file or `wide@1`.
+
+To explore 10,000 rows, set these top-level fields in a v1 plan, keeping the other required fields. Without the flag, only 1,000 (smoke) and 100,000 (reference) are valid.
+
+```toml
+exploratory = true
+rows = 10000
+```
+
+With this flag, even 1,000 and 100,000 remain exploratory, including after an allowed `--rows` override. The resolved scale determines the warmup policy and appears in the plan, preview summary and preparation report (`source.scale`). It contributes to the plan hash. At equal effective input, switching scales preserves the variant ID, input fingerprint and load SQL.
 
 ### Actual preview excerpt
 
@@ -155,6 +164,8 @@ Python `hashlib` and `struct.pack` give the following stream 1 vectors at seed 4
 | large, 2 | 13835058055282163712 | 14424974795957159984 | 2506044468591615493 | −8633455296179779536 | −6717327568263160315 |
 | balance, 38 | 17999999999999999991 | 18094722473458139531 | 4729814384173642498 | −905277526541860459 | −270185615826357499 |
 
+At position 22, `large` rejects 17735155364149154870, 18445678342756935327 and 16076095956014757929 against the same threshold. Index 3 supplies 6946554614969090376, yielding −2276817421885685432. At position 423, [floats](../workloads/component/floats.toml) draws `double_value` from integer ticks in [−2⁵³, 2⁵³]. Index 1 is accepted. Division by 256 gives big-endian IEEE bits `c27ffea373bc1620`.
+
 Over positions 1…100000, the three consecutive BIGINT intervals of width 2⁶² starting at −2⁶³ contain [49788, 25074, 25138] values in v1 and [33140, 33367, 33493] in v2. For `balance`, S = 1999999999999999999. The count with coefficient − L < 446744073709551625 changes from 24075 to 22218. These counts are deterministic regression checks. The [exhaustive test](../src/workloads/oracle.rs) checks the production reduction for every word and span in an eight-bit domain.
 
 The [oracle tests](../tests/workloads/oracle.rs) pin values computed separately with Python hashlib, integer arithmetic and struct.pack. Seed 42 and N = 100,000 apply below. Hex values are in big-endian order. For the unmasked payload bytes use the zero-rate coordinates of A.
@@ -230,7 +241,7 @@ The [library API](../src/cluster/fixture.rs) operates outside timing. The CLI in
 
 1. Resolve a `Selection` against `Some(input.plan())`. Call `cluster::fixture::Preparation::compile(&input, &selection)` with that same resolved plan. This checks explicit overrides and renders every candidate one at a time, retaining only the input references and estimates. Errors identify the file, variant and coordinates. The 48 BYTEA and nine orders combinations can all be compiled offline.
 2. Call `preparation.program(Some(full_id))` or use `None` with a singleton. The program borrows immutable inputs and owns one script. It never reopens a recipe or a matrix. The [compiler](../src/cluster/fixture/compiler.rs) uses no oracle cells. It projects from ordered `generate_series(1,N)`, including when the primary key appears later in the projection. Every legal key increases with the logical position. Literal UTF-8 bytes travel as hex through `decode` and `convert_from`. Decimal coefficients stay exact, timestamp intervals split at whole days, and recursive draws advance only a rejected numeric cell's block index.
-3. `program.prepare(&cancel)` checks the effective N against the v1 scale again. An exploratory plan can preview smaller coordinates but preparing an exploratory source requires N above 100,000. For example, the 10,000 coordinate is preview-only under v1. A preflight error returns before acquisition. Each attempted acquisition returns a report, including on failure. Require `report.cluster.passed` for success. Each invocation uses a fresh cluster. Qualification loops explicitly over variant IDs, independently of projected trials.
+3. `program.prepare(&cancel)` checks the effective N against the v1 scale again. All 48 IDs in example A pass that scale check under the preview plan, 16 each at 10,000, 100,000 and 1,000,000 rows. Each chosen ID still needs its own resource checks. A preflight error returns before acquisition. Each attempted acquisition returns a report, including on failure. Require `report.cluster.passed` for success. Each invocation uses a fresh cluster. Qualification loops explicitly over variant IDs, independently of projected trials.
 4. Keep reports private. The source description contains selection kind and size, suite provenance, plan defaults and overrides, resolution version, group with original file hashes, normalized recipe and optional matrix hashes, generator version, family, declared fields, axes and fixed overrides. The variant records its coordinates, effective parameters, schema, sort key, N and source, seed, input hash and ID. To trace a parameter, check its coordinate, then the group override, then the corresponding declared spec and defaulted base column. Runtime settings, server proof, backend, plan hash, run ID and release evidence are in `cluster`.
 
 The load SHA-256 covers the exact UTF-8 bytes returned by `load_sql()`, including LF after each line from `BEGIN;` through `COMMIT;` in declaration order. The 256 KiB script limit is inclusive. Authentication, acknowledgements, vacuum, publication, inspections, transport, run identity and physical measurements are outside that hash. The same effective recipe via another path produces identical SQL. A script hash cannot establish observed values.
@@ -250,6 +261,8 @@ The [lease](../src/cluster.rs) owns a fresh PostgreSQL 18.7 server. Its newly in
 | Completion | End the read-only transaction and wait for `finished`, clean client EOF and exit, independent slot inspection, resource release and supervisor finalization. Retain the failed stage, bounded SQLSTATE when available, primary failure, cleanup failures and finalization error separately. |
 
 The insertion point for 1D.3 is the private `Program::prepare_with` callback. It receives `Live` and the selected variant while the lock and authenticated session are still held inside `with_cluster`. Read `public.fixture` once there, projecting the ordered columns and ordering by the quoted sort key. A replacement under the same name fails the OID check. Equal OID numbers in two clusters confer no authority. The report contains observations after release and cannot reopen or attach to a source.
+
+The final acknowledgement, stdout EOF and successful client exit are separate requirements. A pipe with an open writer can return `WouldBlock` after the client exits. Supervision retries under the setup deadline until a nonempty read buffer returns zero bytes and the direct child has exited, in either order. Any trailing byte fails the session. The supervisor retains the PID until process group cleanup and exit status collection. The relay is required throughout command exchange and may close normally after the last reply.
 
 The [duplex driver](../src/cluster/route.rs) advances nonblocking short writes, stdout, stderr, both relay directions, cancellation, disk and the monotonic setup deadline together. Each expected control record ends in one LF. JSON aggregates use compact JSONB to avoid embedded physical newlines. The session shares a 256 KiB stdout quota including F9. Stderr is bounded at 16 KiB with only an optional five-character SQLSTATE retained. Compose allows 512 KiB per direction including startup, with at most 8 KiB pending per direction. The future ordered read needs a separate streaming decoder and data budget. The control path cannot buffer a dataset.
 
@@ -272,7 +285,9 @@ These excerpts use N = 1,000 from the smoke plan, resolution v1 and generator v2
 
 ### Qualification coverage
 
-Run these opt-in tests individually with the [local prerequisites and recovery procedure](audit/10-proposed-architecture.md#lifecycle-ownership-and-errors). Each real test retains a private evidence parent. Only the test callback counts rows and compares positions 1, 2, 3, 7, 12, 38 and 1,000 against the independent Rust oracle. The normal protocol performs no full data scan.
+Run these opt-in tests individually with the [local prerequisites and recovery procedure](audit/10-proposed-architecture.md#lifecycle-ownership-and-errors). Each real test retains a private evidence parent. Only the test callback counts rows and compares positions 1, 2, 3, 7, 12, 38, 1,000 and N against the independent Rust oracle. It removes duplicates and out-of-range positions. Both backends also check the four independent rejection vectors above. Only the temporary `edges` recipe adds position 22 and only `floats` adds 423. The check compares exact NUMERIC coefficients and the bytes from `float8send`. The normal protocol performs no full data scan.
+
+The smoke checks prepare 18 native and 10 Compose sources at 1,000 rows. The separate exploratory checks each select only the first ID in the preview table by its full hash (10,000 rows, 64 bytes, zero NULL probability). They verify the exact count, samples, publication and release. The source remains `uncertified` until the ordered verification planned for 1D.3.
 
 ```sh
 export CARGO_NET_OFFLINE=true
@@ -282,12 +297,14 @@ cargo test --locked --test cluster fixture::simulated_native_stage_failures -- -
 cargo test --locked --test cluster fixture::simulated_compose_backpressure -- --ignored --exact
 cargo test --locked --lib cluster::fixture::qualification::real_native -- --ignored --exact --nocapture
 cargo test --locked --lib cluster::fixture::qualification::real_compose -- --ignored --exact --nocapture
+cargo test --locked --lib cluster::fixture::qualification::real_native_exploratory -- --ignored --exact --nocapture
+cargo test --locked --lib cluster::fixture::qualification::real_compose_exploratory -- --ignored --exact --nocapture
 ```
 
 | Family | Native and Compose | Additional native cases |
 |---|---|---|
 | Reference | Narrow and 32-column payload, BIGINT and INT4 | Key only |
-| Component | Both BYTEA masks, arbitrary bytes | INT2, INT4, BIGINT, REAL, DOUBLE PRECISION, NUMERIC, DATE, TIMESTAMP, TIMESTAMPTZ, JSON, JSONB, TEXT, BYTEA, INT4[] and TEXT[]. Includes v2 rejection vectors, dyadic bits, empty and missing lists, nullable elements, extreme instants and literal escaping. |
+| Component | Both BYTEA masks, the exploratory BYTEA case, decimals, floats and temporary edge cases. Includes the four v2 vectors, empty and missing lists, nullable elements, extreme instants and literal escaping. | Full integer domains, temporal sequences including DATE, nonempty arrays, documents and fixed-length text distributions. |
 | Application | Orders and runtime tickets, UUID keys and references, TIMESTAMPTZ, TEXT, NUMERIC, JSONB, BIGINT and BYTEA, including weighted choices | SaaS hotspot references |
 | Historical | INT4[] width 8 | All four legacy widths compile offline at both strict scales. The other widths and the separate TEXT[] historical recipe have no live qualification here. |
 

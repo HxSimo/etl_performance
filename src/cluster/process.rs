@@ -86,27 +86,29 @@ pub(super) fn capture(
     .map_err(|_| Fault::Helper)?;
     let mut bytes = Vec::new();
     let mut buf = [0; 8192];
-    let mut exited = false;
     loop {
         check(child, &bytes)?;
         match stdout.read(&mut buf) {
-            Ok(n) if n > 0 => {
+            // A writer may outlive the direct child. Only a zero-length
+            // read proves EOF. Leave the exit status and PID to supervise.
+            Ok(0) if finished(child)? => {
+                // Drain diagnostics written between the last poll and exit.
+                check(child, &bytes)?;
+                return String::from_utf8(bytes).map_err(|_| Fault::Helper);
+            }
+            Ok(0) => (),
+            Ok(n) => {
                 if bytes.len() + n > 256 * 1024 {
                     return Err(Fault::Helper);
                 }
                 bytes.extend_from_slice(&buf[..n]);
                 continue;
             }
-            Err(e) if e.kind() != io::ErrorKind::WouldBlock => return Err(Fault::Helper),
-            _ => (),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
+            Err(_) => return Err(Fault::Helper),
         }
-        if exited {
-            return String::from_utf8(bytes).map_err(|_| Fault::Helper);
-        }
-        exited = finished(child)?;
-        if !exited {
-            thread::sleep(Duration::from_millis(5))
-        }
+        thread::sleep(Duration::from_millis(5));
     }
 }
 

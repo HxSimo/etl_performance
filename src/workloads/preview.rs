@@ -92,6 +92,9 @@ impl Selection {
             "{} source variants (limit {})",
             s.variants, s.max_variants
         )];
+        if let (Some(scale), Some(rows)) = (s.scale, s.plan_rows) {
+            lines.push(format!("Plan scale {scale:?}, default rows={rows}"));
+        }
         for group in self.groups() {
             let factors = group
                 .axes

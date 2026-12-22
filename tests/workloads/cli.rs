@@ -307,3 +307,58 @@ fn catalog_family_references_and_suites_are_explicit() {
             && text.contains("#48 c6812d16")
     );
 }
+
+#[test]
+fn cli_rows_preserve_explicit_exploration_and_plan_provenance() {
+    for n in [
+        1, 999, 1000, 1001, 10_000, 99_999, 100_000, 100_001, 1_000_000,
+    ] {
+        let rows = n.to_string();
+        let args = [
+            "plan",
+            "plans/preview.toml",
+            "--workload",
+            "workloads/reference/key-only.toml",
+            "--rows",
+            &rows,
+        ];
+        let doc = invoke(root(), &args, 0);
+        let workload = &doc["workload"];
+        assert_eq!(doc["overrides"], json!(["rows"]));
+        assert_eq!(doc["plan"]["experiment"]["dataset"]["scale"], "exploratory");
+        assert_eq!(workload["summary"]["scale"], "exploratory");
+        assert_eq!(workload["variants"][0]["rows"], n);
+        assert_eq!(workload["variants"][0]["rows_source"], "plan.rows");
+    }
+    invoke(root(), &["plan", "plans/smoke.toml", "--rows", "10000"], 2);
+    let tmp = tempdir().unwrap();
+    write(tmp.path(), "base.toml", BYTEA);
+    let fixed = matrix(
+        tmp.path(),
+        "base.toml",
+        "fixed.toml",
+        "[overrides]\nrows=10000",
+    );
+    let mut args = vec![
+        "plan",
+        "plans/preview.toml",
+        "--workload",
+        fixed.to_str().unwrap(),
+    ];
+    let doc = invoke(root(), &args, 0);
+    assert_eq!(
+        doc["workload"]["variants"][0]["rows_source"],
+        "overrides.rows"
+    );
+    args.extend(["--rows", "10000"]);
+    let conflict = invoke(root(), &args, 2);
+    assert!(
+        conflict["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--rows conflicts")
+    );
+    for n in ["0", "2147483648", "4294967296"] {
+        invoke(root(), &["plan", "plans/preview.toml", "--rows", n], 2);
+    }
+}

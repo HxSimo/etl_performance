@@ -107,7 +107,8 @@ pub struct Overrides {
     /// Replace the sink set with one destination.
     #[arg(long, value_enum)]
     pub destination: Option<Destination>,
-    /// Set dataset size. Larger cells require exploratory = true in TOML.
+    /// Set rows to 1000 (smoke) or 100000 (reference). With exploratory = true
+    /// in TOML, any valid positive count stays exploratory.
     #[arg(long)]
     pub rows: Option<u32>,
     /// Select a PostgreSQL backend. Its required inputs must still be present.
@@ -431,9 +432,10 @@ impl Config {
     }
 
     fn dataset(&mut self) -> Result<Dataset, Issue> {
-        let rows = self
-            .rows
-            .ok_or(Issue::invalid("rows", "Choose 1000 or 100000 rows."))?;
+        let rows = self.rows.ok_or(Issue::invalid(
+            "rows",
+            "Set rows to 1000, 100000 or a positive exploratory count.",
+        ))?;
         let scale = match (self.exploratory, rows) {
             (true, _) => Scale::Exploratory,
             (false, 1000) => Scale::Smoke,

@@ -113,7 +113,7 @@ fn invalid_inputs_are_rejected() {
         "pairs = 6",
         "warmups = 1.2",
         "extension_root = 'ext'",
-        "exploratory = true",
+        "exploratory = 1",
         "bogus",
     ] {
         let text = format!("{SMOKE}{option}\n");
@@ -201,4 +201,62 @@ fn candidate_order_and_backend_identity_are_explicit() {
         let other = resolve(&format!("{source}{addition}"), Overrides::default());
         assert_ne!(other.plan().digest(), paired.plan().digest());
     }
+}
+
+#[test]
+fn positive_exploratory_rows_are_explicit_in_toml_and_overrides() {
+    let exploratory = format!("exploratory = true\n{SMOKE}");
+    for n in [
+        1, 999, 1000, 1001, 10_000, 99_999, 100_000, 100_001, 1_000_000,
+    ] {
+        let config = exploratory.replace("rows = 1000", &format!("rows = {n}"));
+        let direct = resolve(&config, Overrides::default());
+        let overridden = resolve(
+            &exploratory,
+            Overrides {
+                rows: Some(n),
+                ..Overrides::default()
+            },
+        );
+        let exp = direct.plan().experiment();
+        assert_eq!(
+            (exp.dataset.scale, exp.dataset.rows),
+            (Scale::Exploratory, n)
+        );
+        assert_eq!(exp.warmups, 1);
+        assert_eq!(direct.plan().digest(), overridden.plan().digest());
+        assert_eq!(overridden.overrides(), ["rows"]);
+        let strict = Config::parse(SMOKE).unwrap().resolve(
+            Path::new("/lab/plans"),
+            Overrides {
+                rows: Some(n),
+                ..Overrides::default()
+            },
+        );
+        match n {
+            1000 => assert_eq!(
+                strict.unwrap().plan().experiment().dataset.scale,
+                Scale::Smoke
+            ),
+            100_000 => assert_eq!(
+                strict.unwrap().plan().experiment().dataset.scale,
+                Scale::Reference
+            ),
+            _ => assert!(strict.is_err()),
+        }
+    }
+    for n in ["-1", "0", "2147483648", "4294967296"] {
+        let config = exploratory.replace("rows = 1000", &format!("rows = {n}"));
+        assert!(
+            Config::parse(&config)
+                .and_then(|c| c.resolve(Path::new("/lab/plans"), Overrides::default()))
+                .is_err()
+        );
+    }
+    assert!(
+        Config::parse(&format!("warmups = 0\n{exploratory}"))
+            .unwrap()
+            .resolve(Path::new("/lab/plans"), Overrides::default())
+            .is_err()
+    );
 }

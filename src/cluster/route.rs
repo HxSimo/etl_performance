@@ -349,3 +349,120 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod completion {
+    use super::*;
+    use std::{
+        os::fd::OwnedFd,
+        process::{ChildStdout, Command},
+    };
+
+    struct Client(Child);
+
+    impl Drop for Client {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn read_ack(child: &mut Child, budget: Budget<'_>) {
+        nonblocking(child.stdout.as_ref().unwrap()).unwrap();
+        let mut channel = Channel {
+            child,
+            progress: &mut || budget.check().map(|_| false),
+            remaining: 256 * 1024,
+        };
+        assert_eq!(channel.control(&[]).unwrap(), b"finished");
+    }
+
+    #[test]
+    fn exited_client_with_an_open_writer_still_needs_eof() {
+        let (reader, writer) = io::pipe().unwrap();
+        let mut client = Client(
+            Command::new("/usr/bin/printf")
+                .arg("finished\n")
+                .stdout(writer.try_clone().unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        let child = &mut client.0;
+        let budget = Budget {
+            deadline: Instant::now() + Duration::from_secs(5),
+            cancel: None,
+        };
+        child.stdout = Some(ChildStdout::from(OwnedFd::from(reader)));
+        let mut writer = Some(writer);
+        while !process::finished(child).unwrap() {
+            budget.check().unwrap();
+            thread::sleep(Duration::from_millis(2));
+        }
+        read_ack(child, budget);
+        assert_eq!(
+            child
+                .stdout
+                .as_mut()
+                .unwrap()
+                .read(&mut [0])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        // Keep the empty pipe open through both exit observation and a retry.
+        let mut polls = 0;
+        let result = process::capture(child, |_, _| {
+            budget.check()?;
+            polls += 1;
+            if polls == 3 {
+                writer.take();
+            }
+            Ok(())
+        });
+        assert!(
+            writer.is_none(),
+            "capture returned {result:?} before stdout EOF"
+        );
+        assert_eq!(result, Ok(String::new()));
+        assert!(child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn stdout_eof_still_needs_client_exit() {
+        let mut client = Client(
+            Command::new("/bin/sh")
+                .args(["-c", r#"printf 'finished\n'; exec 1>&-; read -r gate"#])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let child = &mut client.0;
+        let budget = Budget {
+            deadline: Instant::now() + Duration::from_secs(5),
+            cancel: None,
+        };
+        read_ack(child, budget);
+        loop {
+            budget.check().unwrap();
+            match child.stdout.as_mut().unwrap().read(&mut [0]) {
+                Ok(0) => break,
+                Err(e) if retry(&e) => thread::sleep(Duration::from_millis(2)),
+                other => panic!("unexpected trailer: {other:?}"),
+            }
+        }
+        assert!(!process::finished(child).unwrap());
+        let mut polls = 0;
+        process::capture(child, |child, _| {
+            budget.check()?;
+            polls += 1;
+            if polls == 2 {
+                child.stdin.take().unwrap().write_all(b"exit\n")?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(process::finished(child).unwrap());
+        assert!(child.wait().unwrap().success());
+    }
+}

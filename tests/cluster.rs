@@ -395,8 +395,18 @@ if prepare:
         if line.startswith("SELECT 'published:"): print('published:43',flush=True)
         if line.startswith("WHERE ns.nspname="):
             print(json.dumps(json.loads((root/'catalog').read_text())),flush=True)
-        if line.startswith("SELECT 'finished'"): print('finished',flush=True)
-        if line.startswith('\\q'): sys.exit(3)
+        if line.startswith("SELECT 'finished'"):
+            if action=='unfinished': sys.exit(0)
+            print('finished',flush=True)
+        if line.startswith('\\q'):
+            if action=='stderr-overflow':
+                sys.stderr.write('x'*(16*1024+1))
+                sys.exit(0)
+            if action.startswith('writer-'):
+                (root/action).write_text(str(os.getpid()))
+                while not (root/(action+'-ready')).exists(): time.sleep(0.002)
+                sys.exit(0)
+            sys.exit(3)
     sys.exit(1)
 if '-f' in sys.argv and sys.stdin.read()=='\\q\n':
     (root/'handoff').touch()

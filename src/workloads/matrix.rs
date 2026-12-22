@@ -3,7 +3,7 @@ use super::{
     fingerprint,
     recipe::{self, Parameters, Recipe, Spec},
 };
-use crate::{Digest256, plan::Scale};
+use crate::Digest256;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 use toml::Value;
@@ -182,8 +182,7 @@ impl Group {
             (r.rows, "dataset.rows")
         };
         if let Some(d) = dataset
-            && d.scale != Scale::Exploratory
-            && d.rows != rows
+            && d.validate_scale(rows).is_err()
         {
             return Err(context(format!(
                 "{rows_source}={rows} conflicts with {:?} plan requiring {} rows",

@@ -70,16 +70,14 @@ pub struct Dataset {
 impl Dataset {
     pub(crate) fn validate_scale(&self, rows: u32) -> Result<(), &'static str> {
         match (self.scale, rows) {
-            (Scale::Smoke, 1_000)
-            | (Scale::Reference, 100_000)
-            | (Scale::Exploratory, 100_001..) => {}
-            _ => {
-                return Err(
-                    "Use 1000 smoke or 100000 reference rows. Larger sizes require exploratory = true.",
-                );
+            (Scale::Smoke, 1_000) | (Scale::Reference, 100_000) | (Scale::Exploratory, 1..) => {
+                Ok(())
             }
+            (_, 0) => Err("Rows must be positive."),
+            _ => Err(
+                "Use 1000 smoke or 100000 reference rows. Other positive sizes require exploratory = true.",
+            ),
         }
-        Ok(())
     }
 
     pub(crate) fn validate(&self) -> Result<(), &'static str> {

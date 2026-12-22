@@ -1,7 +1,8 @@
 use super::*;
 use crate::{
-    config::Overrides,
+    config::{Config, Overrides},
     local,
+    plan::Scale,
     workloads::{Cell, Source},
 };
 use serde_json::{Value, json};
@@ -230,15 +231,41 @@ fn every_stage_waits_for_a_distinct_positive_reply() {
 }
 
 #[test]
-fn offline_exploration_does_not_relax_execution_or_override_rules() {
+fn all_exploratory_coordinates_pass_preflight_without_starting_a_cluster() {
+    use std::collections::{BTreeMap, BTreeSet};
     let exploratory =
         local::resolve_file(Path::new("plans/preview.toml"), Overrides::default()).unwrap();
     let grid = selection(&exploratory, "matrices/bytea-size-null.toml");
+    assert!(
+        grid.human()
+            .contains("Plan scale Exploratory, default rows=1000000")
+    );
     let prep = Preparation::compile(&exploratory, &grid).unwrap();
-    let v = &grid.variants()[0];
-    let program = prep.program(Some(v.id())).unwrap();
-    let err = program.prepare(&AtomicBool::new(true)).err().unwrap();
-    assert!(err.contains("rows=10000") && err.contains(v.id()));
+    let mut ids = BTreeSet::new();
+    let mut counts = BTreeMap::new();
+    let cancelled = AtomicBool::new(true);
+    for v in grid.variants() {
+        let program = prep.program(Some(v.id())).unwrap();
+        assert!(ids.insert(v.id()));
+        assert_eq!(v.rows_source(), "matrix.rows");
+        assert!(
+            program
+                .load_sql()
+                .contains(&format!("FROM generate_series(1, {}) AS src(i)", v.rows()))
+        );
+        // Exercise the real prepare guard, stopping before journal allocation.
+        let report = program.prepare(&cancelled).unwrap();
+        assert_eq!(report.source.scale, Scale::Exploratory);
+        assert_eq!(report.cluster.error, Some(Fault::Cancelled));
+        assert_eq!(report.cluster.cleanup, Cleanup::NotAcquired);
+        assert!(report.cluster.run_id.is_none());
+        *counts.entry(v.rows()).or_insert(0) += 1;
+    }
+    assert_eq!(ids.len(), 48);
+    assert_eq!(
+        counts,
+        BTreeMap::from([(10_000, 16), (100_000, 16), (1_000_000, 16)])
+    );
     let other = input();
     assert!(Preparation::compile(&other, &grid).is_err());
     let width = local::resolve_file(
@@ -293,4 +320,84 @@ fn acquisition_rechecks_the_chosen_estimate_before_opening_a_scope() {
     assert_eq!(report.cluster.cleanup, Cleanup::NotAcquired);
     assert!(report.cluster.run_id.is_none());
     assert!(!root.path().join(".etl-pg").exists());
+}
+
+#[test]
+fn profiles_constrain_matrix_rows_without_changing_the_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("matrix.toml");
+    fs::write(
+        dir.path().join("base.toml"),
+        include_str!("../../../workloads/reference/key-only.toml"),
+    )
+    .unwrap();
+    let plan = |rows, exploratory| {
+        let text = format!(
+            "schema_version=1\netl_path='missing'\nrevision='HEAD'\noutput_root='unused'\nwarmups=1\nrows={rows}\nexploratory={exploratory}"
+        );
+        Config::parse(&text)
+            .unwrap()
+            .resolve(dir.path(), Overrides::default())
+            .unwrap()
+    };
+    let smoke = plan(1000, false);
+    let reference = plan(100_000, false);
+    let matrix = |rows: &str| {
+        fs::write(
+            &file,
+            format!("format_version=1\n[workload]\nfile='base.toml'\n[matrix]\nrows=[{rows}]"),
+        )
+        .unwrap()
+    };
+    let resolve = |input: &Resolved| Selection::resolve(Source::File(&file), Some(input.plan()));
+    for n in [
+        1, 999, 1000, 1001, 10_000, 99_999, 100_000, 100_001, 1_000_000,
+    ] {
+        matrix(&n.to_string());
+        let exploratory = plan(n, true);
+        let grid = resolve(&exploratory).unwrap();
+        let program = Preparation::compile(&exploratory, &grid)
+            .unwrap()
+            .program(None)
+            .unwrap();
+        assert_eq!(program.description.scale, Scale::Exploratory);
+        for strict in [&smoke, &reference] {
+            let selected = resolve(strict);
+            if n != strict.plan().experiment().dataset.rows {
+                assert!(selected.err().unwrap().contains("matrix.rows"));
+                continue;
+            }
+            let selected = selected.unwrap();
+            let strict_program = Preparation::compile(strict, &selected)
+                .unwrap()
+                .program(None)
+                .unwrap();
+            assert_ne!(strict.plan().digest(), exploratory.plan().digest());
+            let a = program.description.variant;
+            let b = strict_program.description.variant;
+            assert_eq!(a.id(), b.id());
+            assert_eq!(a.input_sha256(), b.input_sha256());
+            assert_eq!(program.load_sql(), strict_program.load_sql());
+            assert_eq!(program.load_sql_sha256(), strict_program.load_sql_sha256());
+        }
+    }
+    matrix("1000,1001");
+    assert!(resolve(&smoke).err().unwrap().contains("variant 2"));
+    let exploratory = plan(1, true);
+    for rows in ["0", "-1", "2147483648", "4294967296"] {
+        matrix(rows);
+        assert!(resolve(&exploratory).is_err());
+    }
+    fs::write(
+        dir.path().join("base.toml"),
+        include_str!("../../../workloads/historical/int4-array.toml"),
+    )
+    .unwrap();
+    matrix("1,2147483647");
+    let error = resolve(&exploratory).err().unwrap();
+    assert!(
+        error.contains("variant 2") && error.contains("overflow INT4"),
+        "{error}"
+    );
+    assert!(!dir.path().join(".etl-pg").exists());
 }
