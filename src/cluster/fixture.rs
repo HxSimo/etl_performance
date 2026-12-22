@@ -121,8 +121,9 @@ enum Stage {
     Vacuum,
     Publication,
     Catalog,
-    Handoff,
     Read,
+    Handoff,
+    Commit,
     Close,
 }
 
@@ -155,7 +156,7 @@ impl Program<'_> {
     /// Preflight errors return Err. For attempted acquisitions, inspect
     /// `cluster.passed` and retain the whole report even on failure.
     pub fn prepare(&self, cancel: &AtomicBool) -> Preflight<PreparedSource<'_>> {
-        self.prepare_with(cancel, |live, _| live.finish())
+        self.prepare_with(cancel, |_, _| Ok(()))
     }
 
     /// One ordered source read. The live handoff occurs before commit, client
@@ -177,10 +178,11 @@ impl Program<'_> {
         }
         let mut validation = None;
         let mut difference = None;
-        let mut reading = false;
-        let mut report = self.prepare_with(cancel, |mut live, v| {
+        let mut report = self.prepare_with(cancel, |live, stage| {
+            // The locked identity recheck is still part of the catalog stage.
             live.recheck(self)?;
-            reading = true;
+            *stage = Stage::Read;
+            let v = self.selected;
             let mut reader = Reader::new(v, limits);
             let streamed = live.session.copy(Command(&stream::query(v)), &mut reader);
             difference = reader.difference.take();
@@ -189,14 +191,11 @@ impl Program<'_> {
             if !checked.proof.matches(self.selected) {
                 return Err(Fault::Fixture);
             }
-            handoff(&mut live, &checked)?;
-            let catalog = live.finish()?;
+            *stage = Stage::Handoff;
+            handoff(live, &checked)?;
             validation = Some(checked);
-            Ok(catalog)
+            Ok(())
         })?;
-        if reading && report.stage == Stage::Handoff {
-            report.stage = Stage::Read;
-        }
         report.difference = difference;
         if report.client_completed {
             report.validation = validation;
@@ -230,7 +229,7 @@ impl Program<'_> {
     fn prepare_with(
         &self,
         cancel: &AtomicBool,
-        consume: impl FnOnce(Live<'_>, &Variant) -> Result<Catalog>,
+        consume: impl FnOnce(&mut Live<'_>, &mut Stage) -> Result<()>,
     ) -> Preflight<PreparedSource<'_>> {
         let v = self.description.variant;
         let dataset = &self.input.plan().experiment().dataset;
@@ -245,6 +244,7 @@ impl Program<'_> {
             )
         })?;
         let mut stage = Stage::Acquisition;
+        let mut materialized = false;
         let mut catalog = None;
         let cluster = with_cluster(
             self.input,
@@ -253,8 +253,10 @@ impl Program<'_> {
             self.description.estimated_load_bytes,
             |mut session| {
                 let db = session.database.clone();
-                let live = self.materialize(&mut session, &db, &mut stage)?;
-                catalog = Some(consume(live, v)?);
+                let mut live = self.materialize(&mut session, &db, &mut stage)?;
+                materialized = true;
+                consume(&mut live, &mut stage)?;
+                catalog = Some(live.finish(&mut stage)?);
                 stage = Stage::Close;
                 session.close()
             },
@@ -263,7 +265,7 @@ impl Program<'_> {
             source: &self.description,
             client_completed: stage == Stage::Close && cluster.error.is_none(),
             benchmark_sample: false,
-            materialized: matches!(stage, Stage::Handoff | Stage::Close),
+            materialized,
             passed: cluster.passed,
             data_validated: false,
             validation: None,
@@ -313,7 +315,6 @@ impl Program<'_> {
         let record = session.exchange(Command(query))?;
         let catalog: Catalog = serde_json::from_slice(&record).map_err(|_| Fault::Catalog)?;
         catalog.check(db, self.description.variant, table, publication)?;
-        *stage = Stage::Handoff;
         Ok(Live {
             session,
             catalog,
@@ -379,7 +380,7 @@ struct Live<'s> {
 impl Live<'_> {
     fn recheck(&mut self, program: &Program<'_>) -> Result<()> {
         if !program.matches(&self.loaded, &self.sql) {
-            return Err(Fault::Fixture);
+            return Err(Fault::Identity);
         }
         self.catalog
             .check(&self.db, program.selected, self.table, self.publication)?;
@@ -392,7 +393,8 @@ impl Live<'_> {
         Ok(())
     }
 
-    fn finish(self) -> Result<Catalog> {
+    fn finish(self, stage: &mut Stage) -> Result<Catalog> {
+        *stage = Stage::Commit;
         confirm(self.session, "COMMIT;\nSELECT 'finished';\n", b"finished")?;
         Ok(self.catalog)
     }
@@ -413,7 +415,9 @@ impl PreparedSource<'_> {
         let detail = match (&self.validation, &self.difference) {
             (Some(x), _) => format!(
                 "{} rows · encoding {} · SHA-256 {}",
-                x.proof.rows, x.proof.encoding_version, x.proof.observed_sha256
+                x.proof.rows(),
+                x.proof.encoding_version(),
+                x.proof.observed_sha256()
             ),
             (_, Some(d)) => format!("row {} · {:?} · {}", d.position, d.column, d.category),
             _ => format!("{:?}", self.stage),

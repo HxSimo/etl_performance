@@ -257,7 +257,7 @@ The [lease](../src/cluster.rs) owns a fresh PostgreSQL 18.7 server. Its newly in
 | Transaction | Create one logged `public.fixture`, insert the projection, commit, then receive `committed:<table_oid>`. |
 | Conditioning | Send `VACUUM (ANALYZE) public.fixture;` as a standalone psql statement outside the transaction. Wait for the following `analyzed` record. |
 | Publication | Create `bench_pub` for the one qualified table. Wait for `published:<publication_oid>`. Collisions fail. No replication slot or consumer is created. |
-| Handoff | Begin read-only, lock the qualified table in access-share mode, then validate the [catalog record](../src/cluster/fixture/catalog.sql) against the original database and both observed OIDs. Check zero slots, a unique ordinary logged table, ordered built-in attributes, typmods, element OIDs, nullability and a single valid primary key. Check direct publication membership, no schema, filter or column restrictions, and the complete effective relation and column list. |
+| Catalog | Begin read-only, lock the qualified table in access-share mode, then validate the [catalog record](../src/cluster/fixture/catalog.sql) against the original database and both observed OIDs. Check zero slots, a unique ordinary logged table, ordered built-in attributes, typmods, element OIDs, nullability and a single valid primary key. Check direct publication membership, no schema, filter or column restrictions, and the complete effective relation and column list. |
 | Completion | End the read-only transaction and wait for `finished`, clean client EOF and exit, independent slot inspection, resource release and supervisor finalization. Retain the failed stage, bounded SQLSTATE when available, primary failure, cleanup failures and finalization error separately. |
 
 The private `Program::certify_with` callback receives the live source and provisional validation while the lock and authenticated session are still held inside `with_cluster`. The table has been read once in declared column order, ordered by the quoted sort key. A replacement under the same name fails the OID check. Equal OID numbers in two clusters confer no authority. The report contains observations after release and cannot reopen or attach to a source.
@@ -313,7 +313,19 @@ The maximum COPY payload is `21 + N × (2 + Σ(4 + field_max))` bytes. The fixed
 
 The [logical comparison](../src/workloads/logical.rs) receives typed observations in arrival order. Only the next expected position goes to the Rust oracle. It checks strict BIGINT or UUID order, exact key position and every typed value including the deterministic NULL mask. The report records first and last keys and, for BIGINT, a decimal string sum in signed 128-bit arithmetic. Column statistics are positional. Logical bytes count present payloads, including the NUMERIC scale and coefficient, canonical JSONB and present list elements, excluding framing. Min/max and size classes cover present cells. `canonical_bytes` includes framing, `copy_bytes` measures the binary COPY payload excluding protocol envelopes, and `catalog.storage` gives independent physical observations.
 
-The source description proves resolution and compilation. `materialized` requires the checked catalog. `data_validated` and `certification` describe the completed read. Check `passed` separately. Cleanup or unlock failure prevents global success even with a valid proof. Keep `cluster.run_id`, provenance, local observations and failures with the report. Compare stable proofs by full variant ID, including input and recipe hashes, the ordered-schema hash (domain `ordered-schema`, array of name, type, nullable and primary-key tuples), encoding version and load SQL hash. Never infer identity from a digest alone.
+The source description proves resolution and compilation. The JSON `stage` identifies the first failing operation or the last operation reached on success. After `acquisition`, `load`, `vacuum` and `publication`, the stages are as follows.
+
+| Stage | Operation |
+|---|---|
+| `catalog` | Initial catalog check, then the locked identity and catalog recheck for certification. `materialized` becomes true after the initial check and stays true on all later failures. A changed program binding reports `identity`. A replaced relation or publication reports `catalog`. |
+| `read` | Ordered COPY, trailer, acknowledgement and complete proof validation. |
+| `handoff` | One call with the live source and provisional validation. The fixture CLI callback does nothing. |
+| `commit` | Final read-only transaction COMMIT and its `finished` confirmation. This new label also applies to preparation alone, which skips `read` and `handoff`. The initial load transaction remains under `load`. |
+| `close` | Client shutdown, stdout EOF and successful exit. |
+
+Certification publishes `validation` and sets `data_validated` only after client completion. Check `passed` separately. Cleanup or unlock failure prevents global success even with a valid proof. Keep the primary `cluster.error`, cleanup `cluster.failures` and optional `cluster.finalization_error` alongside the run ID and provenance. Neither cleanup nor unlock changes the fixture stage. All fixture reports have `benchmark_sample=false`.
+
+Rust callers obtain a `Proof` through `Comparison::finish()`. Making all fields and column statistics private breaks Rust callers that accessed them directly. The serialized proof retains the same v1 fields and units. `Proof::matches` checks the encoding version, full variant ID, input and recipe hashes, ordered-schema hash (domain `ordered-schema`, array of name, type, nullable and primary-key tuples), N and agreement of the two digests. It cannot authenticate external JSON, establish current database state or confirm cleanup. Compare the load SQL hash separately.
 
 ### Typed encoding v1
 
@@ -338,6 +350,7 @@ Run each named opt-in check separately. Set `LAB_PG_BINDIR` or `LAB_PG_DIGEST` a
 ```sh
 export CARGO_NET_OFFLINE=true
 cargo test --locked --all-targets --all-features -- --list
+cargo test --locked --lib cluster::fixture::tests::simulated_live_handoff_and_commit -- --ignored --exact
 cargo test --locked --test cluster fixture::simulated_certification_requires_completion_exit_and_release -- --ignored --exact
 cargo test --release --locked --lib cluster::fixture::qualification::real_native -- --ignored --exact --nocapture
 cargo test --release --locked --lib cluster::fixture::qualification::real_compose -- --ignored --exact --nocapture

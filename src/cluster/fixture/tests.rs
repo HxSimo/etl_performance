@@ -189,7 +189,7 @@ fn every_stage_waits_for_a_distinct_positive_reply() {
         Stage::Vacuum,
         Stage::Publication,
         Stage::Catalog,
-        Stage::Handoff,
+        Stage::Commit,
     ];
     for stop in 0..=stages.len() {
         let mut client = Mock {
@@ -215,7 +215,7 @@ fn every_stage_waits_for_a_distinct_positive_reply() {
         let mut stage = Stage::Acquisition;
         let result = p
             .materialize(&mut client, &database(), &mut stage)
-            .and_then(Live::finish);
+            .and_then(|live| live.finish(&mut stage));
         if stop < stages.len() {
             assert!(result.is_err());
             assert_eq!(stage, stages[stop]);
@@ -453,9 +453,11 @@ fn locked_recheck_rejects_replaced_relation_or_publication_before_copy() {
         .unwrap()
         .program(None)
         .unwrap();
-    for path in ["/database_oid", "/oid", "/publication/oid"] {
+    for path in ["/database_oid", "/oid", "/publication/oid", "load_sql"] {
         let mut stale = catalog();
-        *stale.pointer_mut(path).unwrap() = json!(123);
+        if path != "load_sql" {
+            *stale.pointer_mut(path).unwrap() = json!(123);
+        }
         let mut client = Mock {
             responses: [
                 Ok(b"committed:42".to_vec()),
@@ -467,12 +469,18 @@ fn locked_recheck_rejects_replaced_relation_or_publication_before_copy() {
             .into(),
             requests: vec![],
         };
-        let mut live = p
-            .materialize(&mut client, &database(), &mut Stage::Acquisition)
-            .unwrap();
-        assert_eq!(live.recheck(&p), Err(Fault::Catalog));
+        let mut stage = Stage::Acquisition;
+        let mut live = p.materialize(&mut client, &database(), &mut stage).unwrap();
+        if path == "load_sql" {
+            live.sql = Digest256::of(b"other program");
+            assert_eq!(live.recheck(&p), Err(Fault::Identity));
+            assert_eq!(client.requests.len(), 4);
+        } else {
+            assert_eq!(live.recheck(&p), Err(Fault::Catalog));
+            assert_eq!(client.requests.len(), 5);
+        }
+        assert_eq!(json!(stage), "catalog");
         assert!(client.requests[3].contains("REPEATABLE READ READ ONLY"));
-        assert_eq!(client.requests.len(), 5);
     }
 }
 
@@ -618,4 +626,88 @@ fn binary_stream_requires_complete_header_records_trailer_and_ack() {
     short.extend(&wire[63..]);
     assert!(reader.feed(&short).unwrap());
     assert!(reader.finish(&mut None).is_err());
+}
+
+#[path = "../../../tests/cluster/simulator.rs"]
+mod simulator;
+
+#[test]
+#[ignore = "uses a disposable foreground test process, Unix socket and loopback listener"]
+fn simulated_live_handoff_and_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let bin = simulator::fixture_bin(root);
+    fs::write(
+        root.join("plan.toml"),
+        include_str!("../../../plans/smoke.toml"),
+    )
+    .unwrap();
+    let input = local::resolve_file(
+        &root.join("plan.toml"),
+        Overrides {
+            pg_bindir: Some("bin".into()),
+            ..Overrides::default()
+        },
+    )
+    .unwrap();
+    let s = Selection::resolve(Source::PlanWidths, Some(input.plan())).unwrap();
+    let program = Preparation::compile(&input, &s)
+        .unwrap()
+        .program(None)
+        .unwrap();
+    for (action, stage, cause, expected_calls) in [
+        ("copy-stale", "catalog", Some("catalog"), 0),
+        ("copy-short", "read", Some("transport"), 0),
+        ("copy-ack", "read", Some("transport"), 0),
+        ("copy-incomplete", "read", Some("fixture"), 0),
+        ("copy-edit", "read", Some("fixture"), 0),
+        ("copy-refuse", "handoff", Some("fixture"), 1),
+        ("copy-commit-error", "commit", Some("fixture"), 1),
+        ("copy-unfinished", "commit", Some("transport"), 1),
+        ("copy-extra", "close", Some("transport"), 1),
+        ("copy-exit", "close", Some("transport"), 1),
+        ("copy-ok", "close", None, 1),
+    ] {
+        simulator::scenario(&bin, action);
+        let mut calls = 0;
+        let mut provisional = Value::Null;
+        let report = program
+            .certify_with(&AtomicBool::new(false), |live, validation| {
+                calls += 1;
+                assert!(validation.proof.matches(&live.loaded));
+                assert!(validation.proof.matches(program.selected));
+                assert!(validation.trailer_and_ack);
+                provisional = json!(validation);
+                let sql = fs::read_to_string(bin.join("commands")).unwrap();
+                assert!(sql.contains("SELECT 'copy_complete'"));
+                // Only the load transaction has committed so far.
+                assert_eq!(sql.matches("COMMIT;").count(), 1);
+                assert!(!sql.contains("SELECT 'finished'"));
+                assert_eq!(
+                    fs::read_to_string(bin.join("calls"))
+                        .unwrap()
+                        .lines()
+                        .count(),
+                    3
+                );
+                if action == "copy-refuse" {
+                    Err(Fault::Fixture)
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap();
+        let doc = json!(report);
+        assert_eq!(calls, expected_calls, "{action}");
+        simulator::assert_certification(&bin, &doc, action, stage, cause);
+        assert_eq!(report.passed(), cause.is_none());
+        if report.passed() {
+            assert_eq!(doc["validation"], provisional);
+            assert!(
+                report
+                    .summary()
+                    .contains("1000 rows · encoding 1 · SHA-256 51da7e07")
+            );
+        }
+    }
 }

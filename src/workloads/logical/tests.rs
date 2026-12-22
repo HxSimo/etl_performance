@@ -178,11 +178,113 @@ fn historical_typed_v1_digests() {
         let v = s.single(None).unwrap();
         let p = proof(v);
         assert!(p.matches(v));
-        assert_eq!(p.encoding_version, 1);
+        assert_eq!(p.encoding_version(), 1);
+        assert_eq!(p.rows(), 1000);
         assert_eq!(p.key_sum.as_deref(), Some("500500"));
         assert_eq!(p.expected_sha256, hex);
-        assert_eq!(p.observed_sha256, hex);
+        assert_eq!(p.observed_sha256(), hex);
     }
+}
+
+#[test]
+fn bytea_proofs_preserve_v1_json_and_follow_identity_across_axis_order() {
+    let s = smoke(Source::File(Path::new("matrices/bytea-smoke.toml")));
+    let [a, b] = s.variants() else { panic!() };
+    assert_eq!(schema(a), schema(b));
+    assert_eq!((a.rows(), b.rows()), (1000, 1000));
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("reversed.toml");
+    std::fs::write(
+        dir.path().join("bytea.toml"),
+        include_str!("../../../workloads/component/bytea.toml"),
+    )
+    .unwrap();
+    std::fs::write(
+        &file,
+        include_str!("../../../matrices/bytea-smoke.toml")
+            .replace("../workloads/component/bytea.toml", "bytea.toml")
+            .replace("[0.1, 0.9]", "[0.9, 0.1]"),
+    )
+    .unwrap();
+    let reversed = smoke(Source::File(&file));
+
+    // Frozen Smoke observations from e87afc9, independent of Proof's serializer.
+    for (v, other, id, input, nulls, payload, logical, canonical, digest) in [
+        (
+            a,
+            b,
+            "123ef6dbd4c2a1a82c07db4783520cc9ca2a08ea4e5bf24f3f4dd01c4e66d4cf",
+            "fe6fac132a814f907bab8477869345748dc1ca36d0840ffdc21bbd4d1e53dbd6",
+            107,
+            228608,
+            236608,
+            246180,
+            "1e367a4db22a98270e5e1c4ab447f24fe15fcddd044cce8c01e02a5d146d02df",
+        ),
+        (
+            b,
+            a,
+            "c1971b7a8007e6ef13ba080ac5bb5a57a18680093944f08579063f02a9d5a4a9",
+            "7be524b0b23f3e29fb243df8e3bf45d9f6ce104a720087206fd5d99ceeb7fc02",
+            898,
+            26112,
+            34112,
+            40520,
+            "e69e71ca0dbe28d2208595cbde281df7803d7226011ef87e2e879b974fbd9fc1",
+        ),
+    ] {
+        let p = proof(v);
+        assert!(p.matches(v));
+        assert!(!p.matches(other));
+        let moved = reversed.single(Some(id)).unwrap();
+        assert_ne!(moved.ordinal(), v.ordinal());
+        assert!(p.matches(moved));
+        assert_eq!(p.observed_sha256(), digest);
+        let expected = serde_json::json!({
+            "encoding_version": 1, "variant_id": id, "input_sha256": input,
+            "recipe_sha256": "7b770cf0784bdc8f0b0fb3f80727c9be0b7937a7e7af53b68827caf0cfa16f93",
+            "schema_sha256": "00638c356677fdbd6748308ba22e9754bd4e852c5826231254a5550cc0dd2484",
+            "rows": 1000, "first_key": 1, "last_key": 1000, "key_sum": "500500",
+            "columns": [
+                {"nulls": 0, "logical_bytes": 8000, "min_bytes": 8, "max_bytes": 8,
+                 "empty": 0, "at_least_1_kib": 0, "elements": 0, "null_elements": 0},
+                {"nulls": nulls, "logical_bytes": payload, "min_bytes": 256, "max_bytes": 256,
+                 "empty": 0, "at_least_1_kib": 0, "elements": 0, "null_elements": 0}
+            ],
+            "logical_bytes": logical, "canonical_bytes": canonical,
+            "expected_sha256": digest, "observed_sha256": digest
+        });
+        assert_eq!(serde_json::to_value(p).unwrap(), expected);
+    }
+}
+
+#[test]
+fn finish_requires_all_rows_keys_and_matching_final_digests() {
+    let s = smoke(Source::Width(0.try_into().unwrap()));
+    let v = s.single(None).unwrap();
+    let compare = |n| {
+        let mut c = Comparison::new(v);
+        for i in 1..=n {
+            c.row(&v.row(i).unwrap()).unwrap();
+        }
+        c
+    };
+    assert_eq!(
+        compare(v.rows() - 1).finish().unwrap_err().category,
+        "row_count"
+    );
+    let mut interrupted = compare(1);
+    let first = interrupted.row(&[]).unwrap_err();
+    assert_eq!(interrupted.row(&v.row(2).unwrap()).unwrap_err(), first);
+    assert_eq!(interrupted.finish().unwrap_err(), first);
+
+    // Exercise final guards even when the per-row checks have succeeded.
+    let mut missing = compare(v.rows());
+    missing.last = None;
+    assert_eq!(missing.finish().unwrap_err().category, "key_missing");
+    let mut divergent = compare(v.rows());
+    divergent.observed.update([0]);
+    assert_eq!(divergent.finish().unwrap_err().category, "digest");
 }
 
 fn rejected(v: &Variant, observed: Vec<C>) -> Difference {

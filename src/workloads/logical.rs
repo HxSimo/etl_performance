@@ -102,7 +102,7 @@ fn encode(out: &mut Vec<u8>, kind: T, cell: &C) -> Result<usize, &'static str> {
 }
 
 #[derive(Default, Serialize, Debug, PartialEq, Eq)]
-pub struct Statistics {
+struct Statistics {
     nulls: u32,
     logical_bytes: u64,
     min_bytes: Option<usize>,
@@ -142,22 +142,40 @@ enum Key {
     Uuid([u8; 16]),
 }
 
+/// Logical evidence from a complete [`Comparison::finish`]. A caller with
+/// exclusive access can check the proof but cannot rewrite its digests.
+///
+/// ```
+/// use etl_performance::workloads::{Variant, logical::Proof};
+/// fn check(proof: &mut Proof, variant: &Variant) -> bool {
+///     proof.matches(variant)
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use etl_performance::workloads::{Variant, logical::Proof};
+/// fn check(proof: &mut Proof, variant: &Variant) -> bool {
+///     proof.expected_sha256.clear();
+///     proof.observed_sha256.clear();
+///     proof.matches(variant)
+/// }
+/// ```
 #[derive(Serialize, Debug, PartialEq, Eq)]
 pub struct Proof {
-    pub encoding_version: u16,
-    pub variant_id: String,
-    pub input_sha256: Digest256,
-    pub recipe_sha256: Digest256,
-    pub schema_sha256: Digest256,
-    pub rows: u32,
+    encoding_version: u16,
+    variant_id: String,
+    input_sha256: Digest256,
+    recipe_sha256: Digest256,
+    schema_sha256: Digest256,
+    rows: u32,
     first_key: Key,
     last_key: Key,
     key_sum: Option<String>,
     columns: Vec<Statistics>,
-    pub logical_bytes: u64,
-    pub canonical_bytes: u64,
-    pub expected_sha256: String,
-    pub observed_sha256: String,
+    logical_bytes: u64,
+    canonical_bytes: u64,
+    expected_sha256: String,
+    observed_sha256: String,
 }
 
 fn schema(v: &Variant) -> Digest256 {
@@ -170,7 +188,20 @@ fn schema(v: &Variant) -> Digest256 {
 }
 
 impl Proof {
-    /// Compare logical evidence separately from selection order and local observations.
+    pub(crate) fn encoding_version(&self) -> u16 {
+        self.encoding_version
+    }
+
+    pub(crate) fn rows(&self) -> u32 {
+        self.rows
+    }
+
+    pub(crate) fn observed_sha256(&self) -> &str {
+        &self.observed_sha256
+    }
+
+    /// Check the logical binding independently of selection order. This says
+    /// nothing about an external report's origin, a live database or release.
     pub fn matches(&self, v: &Variant) -> bool {
         self.encoding_version == ENCODING_VERSION
             && self.variant_id == v.id()
@@ -314,6 +345,9 @@ impl<'v> Comparison<'v> {
         if self.count != v.rows() {
             return Err(failure);
         }
+        let (Some(first_key), Some(last_key)) = (self.first, self.last) else {
+            return Err(self.difference(v.columns().len(), "key_missing"));
+        };
         let mismatch = self.difference(v.columns().len(), "digest");
         let expected_sha256 = format!("{:x}", self.expected.finalize());
         let observed_sha256 = format!("{:x}", self.observed.finalize());
@@ -327,8 +361,8 @@ impl<'v> Comparison<'v> {
             recipe_sha256: v.origin().recipe_sha256().clone(),
             schema_sha256: schema(v),
             rows: self.count,
-            first_key: self.first.expect("positive row count"),
-            last_key: self.last.expect("positive row count"),
+            first_key,
+            last_key,
             key_sum: self.sum.map(|s| s.to_string()),
             logical_bytes: self.columns.iter().map(|s| s.logical_bytes).sum(),
             columns: self.columns,
