@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use toml::Value;
 
-pub const GENERATOR_VERSION: u32 = 1;
+pub const GENERATOR_VERSION: u32 = 2;
 pub const MAX_ROWS: u32 = i32::MAX as u32;
 pub const MAX_CELL: u32 = 1 << 20;
 pub const MAX_ROW: u64 = 4 << 20;

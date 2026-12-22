@@ -1,5 +1,5 @@
 use super::*;
-use etl_performance::plan::Workload;
+use etl_performance::{plan::Workload, workloads::OracleError};
 
 fn at(file: &str, i: u32) -> Vec<Cell> {
     single(&load(format!("workloads/{file}.toml")))
@@ -8,6 +8,98 @@ fn at(file: &str, i: u32) -> Vec<Cell> {
 }
 fn uuid(prefix: u64, n: u64) -> Cell {
     Cell::Uuid(((u128::from(prefix) << 64) | u128::from(n)).to_be_bytes())
+}
+
+// Exact regression witnesses computed independently with hashlib and struct.pack.
+// The temporary BIGINT domain has three equal bins, each 2^62 units wide.
+fn three_quarters() -> String {
+    include_str!("../../workloads/component/integers.toml")
+        .replace("max = 9223372036854775807", "max = 4611686018427387903")
+}
+
+#[test]
+fn uniform_bigint_rejection_regression() {
+    let dir = tempdir().unwrap();
+    let selection = load(write(dir.path(), "integers.toml", &three_quarters()));
+    let v = single(&selection);
+    let mut bins = [0; 3];
+    for i in 1..=100_000 {
+        let Cell::Bigint(value) = v.row(i).unwrap()[3] else {
+            panic!()
+        };
+        let offset = i128::from(value) - i128::from(i64::MIN);
+        bins[(offset >> 62) as usize] += 1;
+    }
+    assert_eq!(
+        (bins, &v.row(2).unwrap()[3]),
+        (
+            [33_140, 33_367, 33_493],
+            &Cell::Bigint(-6_717_327_568_263_160_315)
+        )
+    );
+}
+
+#[test]
+fn uniform_decimal_rejection_regression() {
+    let dir = tempdir().unwrap();
+    let selection = load(write(
+        dir.path(),
+        "decimals.toml",
+        include_str!("../../workloads/component/decimals.toml"),
+    ));
+    let v = single(&selection);
+    let balance = |i| {
+        let Cell::Numeric { units, scale: 6 } = v.row(i).unwrap()[2] else {
+            panic!()
+        };
+        units
+    };
+    let count = (1..=100_000)
+        .filter(|&i| balance(i) + 999_999_999_999_999_999 < 446_744_073_709_551_625)
+        .count();
+    assert_eq!((count, balance(38)), (22_218, -270_185_615_826_357_499));
+}
+
+#[test]
+fn uniform_retries_are_local_to_one_column_and_position() {
+    let dir = tempdir().unwrap();
+    let integers = three_quarters();
+    let numeric = load(write(dir.path(), "integers.toml", &integers));
+    let orders = load("workloads/application/ecommerce_orders.toml");
+    // Put the draw before the UUID, reference, choices, amount and nullable text.
+    let (_, large) = integers.rsplit_once("[[dataset.columns]]").unwrap();
+    let combined = ORDERS.replace("rows = 100000", "rows = 22").replacen(
+        "[[dataset.columns]]",
+        &format!("[[dataset.columns]]{large}\n[[dataset.columns]]"),
+        1,
+    );
+    let mixed = load(write(dir.path(), "mixed.toml", &combined));
+    let v = single(&mixed);
+    // Row 22 rejects indices 0, 1 and 2. Row 2 rejects only index 0.
+    assert_eq!(
+        v.row(22).unwrap()[0],
+        Cell::Bigint(-2_276_817_421_885_685_432)
+    );
+    assert_eq!(
+        v.row(2).unwrap()[0],
+        Cell::Bigint(-6_717_327_568_263_160_315)
+    );
+    let mut rows = v.iter_rows();
+    for i in 1..=22 {
+        let row = rows.next().unwrap().unwrap();
+        assert_eq!(row[0], single(&numeric).row(i).unwrap()[3]);
+        assert_eq!(row[1..], single(&orders).row(i).unwrap());
+    }
+    assert!(rows.next().is_none());
+}
+
+#[test]
+fn uniform_double_reduces_integer_ticks_before_conversion() {
+    // The first double_value rejection occurs at row 423 for seed 42.
+    let Cell::Double(value) = at("component/floats", 423)[2] else {
+        panic!()
+    };
+    assert_eq!(value.to_bits(), 0xc27f_fea3_73bc_1620);
 }
 
 // Independently computed with Python hashlib, integer arithmetic and struct.pack.
@@ -260,13 +352,24 @@ fn historical_controls_have_one_based_exact_values_and_no_seed() {
 fn coverage_random_access_matches_iteration_out_of_order() {
     let s = load("suites/coverage.toml");
     for v in s.variants() {
-        let first: Vec<_> = v.iter_rows().take(7).collect();
+        let first = v
+            .iter_rows()
+            .take(7)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
         for i in [7, 1, 6, 2, 5, 4, 3] {
             assert_eq!(v.row(i).unwrap(), first[i as usize - 1]);
         }
-        assert!(v.row(0).is_none());
-        assert!(v.row(v.rows()).is_some());
-        assert!(v.row(v.rows() + 1).is_none());
+        assert!(v.row(v.rows()).is_ok());
+        for position in [0, v.rows() + 1] {
+            assert_eq!(
+                v.row(position),
+                Err(OracleError::PositionOutOfRange {
+                    position,
+                    rows: v.rows()
+                })
+            );
+        }
     }
 }
 

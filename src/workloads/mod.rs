@@ -8,7 +8,7 @@ mod types;
 
 pub use catalog::{Catalog, Entry, FileInfo, default_catalog};
 pub use matrix::{Axis, Group, MAX_AXES, MAX_VALUES};
-pub use oracle::Cell;
+pub use oracle::{Cell, OracleError};
 pub use preview::Projection;
 pub use recipe::{
     Bounds, Column, Content, Distribution, Family, GENERATOR_VERSION, Parameter, Rule,

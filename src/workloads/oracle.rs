@@ -4,6 +4,35 @@ use super::{
     recipe::{JSON_HEAD, MILLION, json_min},
 };
 use sha2::{Digest, Sha256};
+use std::fmt;
+
+// The block encoding is independent of the generator version used for identities.
+const BLOCK_PREFIX: &[u8] = b"etl-data-v1\0";
+const WORD_SPACE: u128 = 1u128 << 64;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum OracleError {
+    PositionOutOfRange { position: u32, rows: u32 },
+    UniformExhausted { position: u32, column: String },
+}
+
+impl fmt::Display for OracleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PositionOutOfRange { position, rows } => {
+                write!(f, "row {position} outside 1..={rows}")
+            }
+            Self::UniformExhausted { position, column } => {
+                write!(
+                    f,
+                    "row {position}, column {column}: uniform block counter exhausted"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for OracleError {}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Cell {
@@ -27,27 +56,30 @@ pub enum Cell {
 }
 
 impl Variant {
-    pub fn row(&self, i: u32) -> Option<Vec<Cell>> {
+    /// Generate one complete row or report the invalid position or exhausted draw.
+    pub fn row(&self, i: u32) -> Result<Vec<Cell>, OracleError> {
         if !(1..=self.rows).contains(&i) {
-            return None;
+            return Err(OracleError::PositionOutOfRange {
+                position: i,
+                rows: self.rows,
+            });
         }
-        Some(
-            self.columns
-                .iter()
-                .map(|column| {
-                    Draw {
-                        seed: self.seed.unwrap_or(0),
-                        i,
-                        column,
-                    }
-                    .cell()
-                })
-                .collect(),
-        )
+        self.columns
+            .iter()
+            .map(|column| {
+                Draw {
+                    seed: self.seed.unwrap_or(0),
+                    i,
+                    column,
+                }
+                .cell()
+            })
+            .collect()
     }
 
-    pub fn iter_rows(&self) -> impl Iterator<Item = Vec<Cell>> + '_ {
-        (1..=self.rows).map(|i| self.row(i).expect("one-based position in range"))
+    /// Propagate each item with `?`. Only the end of the position range signals EOF.
+    pub fn iter_rows(&self) -> impl Iterator<Item = Result<Vec<Cell>, OracleError>> + '_ {
+        (1..=self.rows).map(|i| self.row(i))
     }
 }
 
@@ -60,7 +92,7 @@ struct Draw<'a> {
 impl Draw<'_> {
     fn block(&self, stream: u8, index: u32) -> [u8; 32] {
         Sha256::new()
-            .chain_update(b"etl-data-v1\0")
+            .chain_update(BLOCK_PREFIX)
             .chain_update(self.seed.to_be_bytes())
             .chain_update(self.column.name.as_bytes())
             .chain_update([0, stream])
@@ -72,6 +104,30 @@ impl Draw<'_> {
     fn word(&self, stream: u8, index: u32) -> u64 {
         u64::from_be_bytes(self.block(stream, index)[..8].try_into().unwrap())
     }
+
+    // Keep only complete sets of residues. Both span and threshold can equal 2^64.
+    fn uniform<const M: u128>(
+        &self,
+        min: i64,
+        max: i64,
+        words: impl IntoIterator<Item = u64>,
+    ) -> Result<i64, OracleError> {
+        let lo = i128::from(min);
+        let span = (i128::from(max) - lo + 1) as u128;
+        debug_assert!((1..=M).contains(&span));
+        let threshold = M - M % span;
+        for word in words {
+            let w = u128::from(word);
+            if w < threshold {
+                return Ok((lo + (w % span) as i128) as i64);
+            }
+        }
+        Err(OracleError::UniformExhausted {
+            position: self.i,
+            column: self.column.name.clone(),
+        })
+    }
+
     fn mask(&self, stream: u8, index: u32, ppm: u32) -> bool {
         ppm != 0 && self.word(stream, index) % u64::from(MILLION) < u64::from(ppm)
     }
@@ -122,18 +178,18 @@ impl Draw<'_> {
         }
     }
 
-    fn cell(&self) -> Cell {
+    fn cell(&self) -> Result<Cell, OracleError> {
         if self.mask(0, 0, self.column.null_ppm) {
-            return Cell::Null;
+            return Ok(Cell::Null);
         }
-        match &self.column.rule {
+        Ok(match &self.column.rule {
             Rule::Sequence { start, step } | Rule::TimeSequence { start, step } => self
                 .number((i128::from(*start) + i128::from(*step) * i128::from(self.i - 1)) as i64),
             Rule::Constant { value } => self.number(*value),
             Rule::Uniform { min, max } => {
-                // The full BIGINT domain has 2^64 points.
-                let lo = i128::from(*min);
-                self.number((lo + i128::from(self.word(1, 0)) % (i128::from(*max) - lo + 1)) as i64)
+                // Include the last legal index exactly once, without wrapping to zero.
+                let words = (0..=u32::MAX).map(|index| self.word(1, index));
+                self.number(self.uniform::<WORD_SPACE>(*min, *max, words)?)
             }
             Rule::DeterministicUuid => self.uuid(self.i.into()),
             Rule::ForeignReference {
@@ -154,7 +210,7 @@ impl Draw<'_> {
                 let mut index = self.word(1, 0) % total;
                 for (value, &weight) in values.iter().zip(weights) {
                     if index < u64::from(weight) {
-                        return Cell::Text(value.clone());
+                        return Ok(Cell::Text(value.clone()));
                     }
                     index -= u64::from(weight);
                 }
@@ -204,6 +260,135 @@ impl Draw<'_> {
                     Cell::TextArray(values.map(|x| x.map(|n| format!("v{n}"))).collect())
                 }
             }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn large() -> Column {
+        Column {
+            name: "large".into(),
+            kind: T::Bigint,
+            primary_key: false,
+            nullable: false,
+            null_ppm: 0,
+            rule: Rule::Uniform {
+                min: i64::MIN,
+                max: (1 << 62) - 1,
+            },
         }
+    }
+
+    #[test]
+    fn singleton_power_of_two_and_full_bigint_accept_the_maximum_word() {
+        let draw = Draw {
+            seed: 42,
+            i: 2,
+            column: &large(),
+        };
+        for (min, max) in [(7, 7), (-8, 7), (i64::MIN, i64::MAX)] {
+            assert_eq!(draw.uniform::<WORD_SPACE>(min, max, [0]), Ok(min));
+            assert_eq!(draw.uniform::<WORD_SPACE>(min, max, [u64::MAX]), Ok(max));
+        }
+    }
+
+    #[test]
+    fn threshold_is_exclusive_and_retries_stop_at_first_acceptance() {
+        let draw = Draw {
+            seed: 42,
+            i: 2,
+            column: &large(),
+        };
+        // Seven signed values straddling zero. 2^64 mod 7 = 2.
+        let threshold = u64::MAX - 1;
+        assert_eq!(draw.uniform::<WORD_SPACE>(-3, 3, [threshold - 1]), Ok(3));
+        let mut words = [threshold, u64::MAX, threshold, 10, 11].into_iter();
+        assert_eq!(draw.uniform::<WORD_SPACE>(-3, 3, &mut words), Ok(0));
+        assert_eq!(words.next(), Some(11));
+    }
+
+    #[test]
+    fn last_block_is_usable_and_exhaustion_is_an_error() {
+        let draw = Draw {
+            seed: 42,
+            i: 2,
+            column: &large(),
+        };
+        let last = (u32::MAX - 1)..=u32::MAX;
+        let words = last
+            .clone()
+            .map(|index| if index == u32::MAX { 4 } else { u64::MAX });
+        assert_eq!(draw.uniform::<WORD_SPACE>(-3, 3, words), Ok(1));
+        assert_eq!(
+            draw.uniform::<WORD_SPACE>(-3, 3, last.map(|_| u64::MAX)),
+            Err(OracleError::UniformExhausted {
+                position: 2,
+                column: "large".into()
+            })
+        );
+    }
+
+    #[test]
+    fn every_eight_bit_span_has_equal_accepted_preimage_counts() {
+        let draw = Draw {
+            seed: 42,
+            i: 2,
+            column: &large(),
+        };
+        for span in 1..=256 {
+            let mut counts = vec![0; span];
+            let mut rejected = 0;
+            for word in 0..256 {
+                // A one-word stream exposes each rejection in the production sampler.
+                match draw.uniform::<256>(0, span as i64 - 1, [word]) {
+                    Ok(value) => counts[value as usize] += 1,
+                    Err(OracleError::UniformExhausted { .. }) => rejected += 1,
+                    Err(other) => panic!("{other}"),
+                }
+            }
+            assert_eq!(rejected, 256 % span);
+            assert_eq!(counts, vec![256 / span; span]);
+        }
+    }
+
+    #[test]
+    fn stream_one_keeps_v1_block_bytes_and_uses_the_next_index() {
+        let draw = Draw {
+            seed: 42,
+            i: 2,
+            column: &large(),
+        };
+        assert_eq!(draw.word(1, 0), 14_424_974_795_957_159_984);
+        assert_eq!(draw.word(1, 1), 2_506_044_468_591_615_493);
+        assert_eq!(draw.cell(), Ok(Cell::Bigint(-6_717_327_568_263_160_315)));
+
+        let balance = Draw {
+            seed: 42,
+            i: 38,
+            column: &Column {
+                name: "balance".into(),
+                kind: T::Numeric {
+                    precision: 18,
+                    scale: 6,
+                },
+                rule: Rule::Uniform {
+                    min: -999_999_999_999_999_999,
+                    max: 999_999_999_999_999_999,
+                },
+                ..large()
+            },
+        };
+        assert_eq!(balance.word(1, 0), 18_094_722_473_458_139_531);
+        assert_eq!(balance.word(1, 1), 4_729_814_384_173_642_498);
+        assert_eq!(
+            balance.cell(),
+            Ok(Cell::Numeric {
+                units: -270_185_615_826_357_499,
+                scale: 6
+            })
+        );
     }
 }

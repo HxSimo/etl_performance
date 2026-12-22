@@ -32,7 +32,7 @@ fn catalog_rejects_duplicate_identities_aliases_cycles_and_unreadable_inputs() {
     for entry in catalog.entries() {
         let s = load(&entry.file.path);
         assert_eq!(single(&s).name(), entry.name);
-        assert!(single(&s).row(1).is_some());
+        assert!(single(&s).row(1).is_ok());
     }
 }
 

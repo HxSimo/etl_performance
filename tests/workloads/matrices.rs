@@ -4,6 +4,21 @@ use std::collections::{BTreeMap, BTreeSet};
 #[test]
 fn bytea_product_has_exact_order_marginals_and_stable_ids() {
     let grid = load(GRID);
+    // Independent compact JSON and SHA-256 vectors for the global generator v2.
+    let group = &grid.groups()[0];
+    assert_eq!((group.format_version, group.generator_version), (1, 2));
+    assert_eq!(
+        group.recipe_sha256().hex(),
+        "7b770cf0784bdc8f0b0fb3f80727c9be0b7937a7e7af53b68827caf0cfa16f93"
+    );
+    assert_eq!(
+        group.matrix_sha256.as_ref().unwrap().hex(),
+        "f2fc4d8731e5eb3bcd229bdc02bd2e173a0d310c9be1a5ae8a3b85dea284e01c"
+    );
+    assert_eq!(
+        grid.variants()[0].input_sha256().hex(),
+        "2c8af3dcbd40686e6fe3916c296fb8e3dc6c87a7f34b31ff4458cd9011f76a3f"
+    );
     assert_eq!(grid.summary().variants, 48);
     assert!(grid.summary().unavailable.is_some());
     assert_eq!(
@@ -52,15 +67,15 @@ fn bytea_product_has_exact_order_marginals_and_stable_ids() {
     for (n, id) in [
         (
             1,
-            "70d18b9968d218bb294e543bdea2589424ee55ec3dcf36d761d78fad1cc3dc0d",
+            "54172029e07fca441e7c5fbab952545c8f17fdfa612760f94956c668a68b1c8a",
         ),
         (
             5,
-            "cb8bd26a660c1a11300c7ff83eecb66ca20d150808b04df6c612f47801897df0",
+            "2545ed67b3fe0fc13f42642adcae61b40400224888b2fd7dce74d21408390fe0",
         ),
         (
             48,
-            "b0e7219fb173564bb6e3a7d1f1e9dfe6f97f5275440624590a299dacf1b44c0c",
+            "c6812d16e94c19add5e3d3c0f9f85adb01b56fd60069acf9d26461402c004436",
         ),
     ] {
         assert_eq!(grid.single(Some(id)).unwrap().ordinal(), n);
@@ -163,7 +178,10 @@ fn effective_equality_retains_distinct_declared_documents() {
     for equivalent in [&axis, &fixed, &updated] {
         assert_eq!(single(equivalent).id(), single(&base).id());
         for i in [1, 7, 100000] {
-            assert_eq!(single(equivalent).row(i), single(&base).row(i))
+            assert_eq!(
+                single(equivalent).row(i).unwrap(),
+                single(&base).row(i).unwrap()
+            )
         }
     }
     assert_ne!(single(&masked).id(), single(&updated).id());
@@ -323,7 +341,7 @@ fn plan_treatment_and_order_seed_cannot_change_source_values() {
     assert_eq!(a.summary().rows_by_source["matrix.rows"][&100000], 16);
     for (x, y) in a.variants().iter().zip(b.variants()) {
         assert_eq!(x.id(), y.id());
-        assert_eq!(x.row(7), y.row(7));
+        assert_eq!(x.row(7).unwrap(), y.row(7).unwrap());
     }
 }
 

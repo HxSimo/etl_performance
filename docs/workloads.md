@@ -23,7 +23,7 @@ lab=target/debug/etl-performance
 "$lab" workload inspect --plan plans/smoke.toml
 "$lab" workload inspect --width 32
 "$lab" plan plans/smoke.toml --workload matrices/bytea-smoke.toml --json
-"$lab" workload inspect matrices/bytea-size-null.toml --variant-id 70d18b9968d218bb294e543bdea2589424ee55ec3dcf36d761d78fad1cc3dc0d
+"$lab" workload inspect matrices/bytea-size-null.toml --variant-id 54172029e07fca441e7c5fbab952545c8f17fdfa612760f94956c668a68b1c8a
 ```
 
 With a full ID, inspection returns the selected ID alongside the fully validated selection. The ordinal starts at 1 and is informational. A missing ID is sufficient for individual use only when the selection has exactly one member. `Selection::single` rejects unknown IDs and missing choices. Duplicate identities invalidate the whole selection before any output.
@@ -64,9 +64,9 @@ These coordinates come from `workload inspect matrices/bytea-size-null.toml --pl
 
 | Ordinal | N | NULL probability | Bytes | Full variant ID |
 |---:|---:|---:|---:|---|
-| 1 | 10000 | 0.0 | 64 | `70d18b9968d218bb294e543bdea2589424ee55ec3dcf36d761d78fad1cc3dc0d` |
-| 5 | 10000 | 0.1 | 64 | `cb8bd26a660c1a11300c7ff83eecb66ca20d150808b04df6c612f47801897df0` |
-| 48 | 1000000 | 0.9 | 4096 | `b0e7219fb173564bb6e3a7d1f1e9dfe6f97f5275440624590a299dacf1b44c0c` |
+| 1 | 10000 | 0.0 | 64 | `54172029e07fca441e7c5fbab952545c8f17fdfa612760f94956c668a68b1c8a` |
+| 5 | 10000 | 0.1 | 64 | `2545ed67b3fe0fc13f42642adcae61b40400224888b2fd7dce74d21408390fe0` |
+| 48 | 1000000 | 0.9 | 4096 | `c6812d16e94c19add5e3d3c0f9f85adb01b56fd60069acf9d26461402c004436` |
 
 The [projection plan](../plans/preview.toml) supplies two unresolved revision roles, two destinations, ten pairs per variant and destination, and two warmups per variant, revision and destination. This gives 48 × 2 × 10 = **960 pairs**, 960 × 2 = **1,920 measured trials**, 48 × 2 × 2 × 2 = **384 warmups** and **2,304 projected executions**. Backend counts never enter this product. There is no scheduler or observation. Without a plan the trial factors are unknown. A single-revision v1 plan specifies warmups but has no unpaired repetition count. The JSON summary uses null and an explicit reason for unavailable estimates.
 
@@ -83,9 +83,11 @@ Use the historical **suite** for #1312 and #1329 together. #1312 reuses the comp
 
 Three other scenarios need evidence beyond a source table. #1306 requires replication metadata and a replication lifecycle. #1309 requires setup and loading of many schemas and their catalog state. #1310 requires change data capture, an ordered stream of mutations and a BigQuery destination. None is an executable recipe or a passed check here.
 
-## Generator contract v1
+## Generator contract v2
 
 The public [workloads module](../src/workloads/mod.rs) keeps the existing `plan::Workload`, `plan::Dataset` and `config::Resolved` meanings intact. The CLI uses `local::resolve_file` to parse a plan offline. `catalog::Document` validates a `recipe::DatasetDoc` into a `Recipe`. `Catalog` and `Source` select documents. `matrix::Grid` checks the product. `Selection::resolve` returns ordered `Group` and `Variant` snapshots plus a `Projection`. `Variant::origin()` retains the group, declared recipe and file provenance. Use `Variant::columns()` and `sort_key()` for the effective table. The [oracle](../src/workloads/oracle.rs) returns typed `Cell` values via `row(i)` or `iter_rows()`. It never opens a file, reads an observed key, sorts keys, serializes transport data or retains previous rows.
+
+`row(i)` returns `Result<Vec<Cell>, OracleError>`. Invalid positions produce `PositionOutOfRange`. Each item of `iter_rows()` is a row result. Propagate errors immediately in future preparation and certification. Only completion of positions 1 through N is normal EOF. A failed draw invalidates the entire row and must fail the operation.
 
 ### Columns and options
 
@@ -115,12 +117,12 @@ ASCII("etl-data-v1") || 00 || u64be(seed) || ASCII(normalized_column_name)
 || 00 || u8(stream) || u32be(i) || u32be(index)
 ```
 
-All integer fields have fixed widths. Use index 0 unless specified. Interpret the first eight digest bytes as an **unsigned** big-endian integer W. For [L,U] take L + W mod (U−L+1), computing the full range in wide integers, including 2⁶⁴ for BIGINT. A future PostgreSQL implementation can use exact numeric intermediates. The name `uniform` describes the target distribution. Modulo reduction has a small bias when the span does not divide 2⁶⁴.
+The block encoding stays at `etl-data-v1` across generator versions 1 and 2. All integer fields have fixed widths. Use index 0 unless specified. Interpret the first eight digest bytes as an **unsigned** big-endian integer W in [0, 2⁶⁴−1].
 
 | Stream | Purpose |
 |---:|---|
 | 0 | Whole-cell SQL NULL mask |
-| 1 | Numeric draw, choice or reference suffix |
+| 1 | Numeric draw with retries, choice or reference suffix |
 | 2 | Byte or element count |
 | 3 | Content blocks at indices 0, 1, … |
 | 4 | UUID prefix at i = 0 |
@@ -131,7 +133,29 @@ For dispersed bytes concatenate full content blocks and take exactly the request
 
 Rates are TOML numbers in [0,1] representable in millionths. Round the parsed value times 1,000,000 to the nearest integer and require division by 1,000,000 to recover the parsed value exactly. Use W mod 1,000,000 < ppm. Zero never masks and one always masks. Intermediate probabilities give no quota guarantee. The mask never advances any other stream. Changing N preserves existing row prefixes. Adding a different column cannot perturb an existing draw.
 
+### Numeric uniform draws and the PostgreSQL handoff
+
+Generator v2 changes only numeric `Rule::Uniform`. Apply the following algorithm independently in PostgreSQL in 1D.2. Use exact integer arithmetic throughout the draw. PostgreSQL intermediates must accommodate 2⁶⁴, for example with exact `numeric` values.
+
+1. Use the validated inclusive bounds L and U in signed integer units, scaled decimal coefficients or dyadic ticks. Compute S = U − L + 1 in wide signed arithmetic. Then 1 ≤ S ≤ M, where M = 2⁶⁴ = 18446744073709551616. Set T = M − (M mod S). Both S and T can equal M.
+2. For each present cell start at stream 1, block index 0. If W < T, accept immediately and return L + (W mod S). For the full BIGINT domain T = S = M and every word is accepted.
+3. If W ≥ T, increment only the unsigned 32-bit block index and hash a fresh block with the same prefix, seed, column name, stream and row. Index 4294967295 is usable once. Rejection there raises `UniformExhausted` with row and column. Abort without wrapping, substituting a value, skipping a row or reporting EOF.
+4. Convert the accepted integer to the declared type. Keep NUMERIC units at scale s, and divide REAL and DOUBLE PRECISION ticks by 256 exactly. A first-word acceptance retains the v1 value.
+
+The accepted interval [0,T) consists of whole sets of S residues. Each residue has exactly T/S preimages. Given independent uniform words, the first accepted result is uniform conditional on success. A fixed seed yields deterministic rows without guaranteed frequencies.
+
+The rejection guarantee applies only to numeric draws. Lengths and UUID reference suffixes (including distribution `uniform`) still use A + (W mod (B − A + 1)) for the selected range [A,B], at index 0 of streams 2 and 1 respectively. NULL masks, weighted choices, hotspot selection and content also keep their original reductions. Modulo bias can remain in these other draws.
+
 ### Independent reference vectors
+
+Python `hashlib` and `struct.pack` give the following stream 1 vectors at seed 42. For `large`, copy [integers](../workloads/component/integers.toml) and change only the maximum to 4611686018427387903. For `balance`, use [decimals](../workloads/component/decimals.toml) unchanged.
+
+| Column and row | T | Rejected W at index 0 | Accepted W at index 1 | v1 units | v2 units |
+|---|---:|---:|---:|---:|---:|
+| large, 2 | 13835058055282163712 | 14424974795957159984 | 2506044468591615493 | −8633455296179779536 | −6717327568263160315 |
+| balance, 38 | 17999999999999999991 | 18094722473458139531 | 4729814384173642498 | −905277526541860459 | −270185615826357499 |
+
+Over positions 1…100000, the three consecutive BIGINT intervals of width 2⁶² starting at −2⁶³ contain [49788, 25074, 25138] values in v1 and [33140, 33367, 33493] in v2. For `balance`, S = 1999999999999999999. The count with coefficient − L < 446744073709551625 changes from 24075 to 22218. These counts are deterministic regression checks. The [exhaustive test](../src/workloads/oracle.rs) checks the production reduction for every word and span in an eight-bit domain.
 
 The [oracle tests](../tests/workloads/oracle.rs) pin values computed separately with Python hashlib, integer arithmetic and struct.pack. Seed 42 and N = 100,000 apply below. Hex values are in big-endian order. For the unmasked payload bytes use the zero-rate coordinates of A.
 
@@ -172,6 +196,8 @@ The raw file SHA-256 covers the exact UTF-8 bytes of each input document. Preser
 Column order within each object is name, type, primary_key, nullable, null_ppm, rule. Types serialize as uppercase names except NUMERIC, which holds precision then scale. Rule fields begin with the generator tag and follow [Rule declaration order](../src/workloads/recipe.rs). Decimal and temporal parameters use scaled integers and epoch units. Fixed lengths normalize to equal bounds. Family is editorial. File paths, comments, TOML property order, hidden defaults, coordinate order, ordinal, backend, destination, repetition, build and runtime details stay outside variant identity. The separate [plan hash](audit/10-proposed-architecture.md) retains its original v1 contract. Record both plan hash and variant ID when associating a source with a plan.
 
 Bump `format_version` for incompatible syntax, `dataset.version` for a changed published recipe, and `GENERATOR_VERSION` whenever an algorithm or default can change generated values. Update independent vectors with the algorithm. Changing canonical bytes requires a new hash format version. Editorial changes require no value-version bump.
+
+Phase 1D.1.1 raises the global `GENERATOR_VERSION` from 1 to 2. Recipe and input hashes include that version directly. Matrix hashes include the recipe hash, and variant IDs include the input tuple. Reinspect every selection to obtain v2 IDs, even for BYTEA and historical arrays whose values stay unchanged. Document syntax, recipe versions, canonical encoding, raw file hashes and v1 plan hashes remain unchanged for the same inputs.
 
 | Limit | Inclusive bound |
 |---|---|

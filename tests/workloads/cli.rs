@@ -79,13 +79,13 @@ fn same_binary_discovers_new_recipe_and_observes_changes_only_on_reload() {
     let first = inspect();
     assert_eq!(first["variants"][0]["sort_key"], "ticket_no");
     let held = load(&path);
-    let row = single(&held).row(7);
+    let row = single(&held).row(7).unwrap();
     fs::write(&path, TICKETS.replace("size_bytes = 64", "size_bytes = 65")).unwrap();
     assert_ne!(
         inspect()["variants"][0]["variant_id"],
         first["variants"][0]["variant_id"]
     );
-    assert_eq!(single(&held).row(7), row);
+    assert_eq!(single(&held).row(7).unwrap(), row);
     assert_eq!(single(&held).id(), first["variants"][0]["variant_id"]);
 }
 
@@ -145,9 +145,9 @@ fn fresh_processes_agree_after_moving_the_directory() {
         println!(
             "VECTOR {} {:?} {:?} {:?}",
             v.id(),
-            v.row(1),
-            v.row(7),
-            v.row(1000)
+            v.row(1).unwrap(),
+            v.row(7).unwrap(),
+            v.row(1000).unwrap()
         );
         return;
     }
@@ -333,6 +333,6 @@ fn catalog_family_references_and_suites_are_explicit() {
     assert!(
         out.status.success()
             && text.contains("2304 projected executions")
-            && text.contains("#48 b0e7219f")
+            && text.contains("#48 c6812d16")
     );
 }
