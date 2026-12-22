@@ -265,7 +265,7 @@ fn execute(cli: Cli) -> Result<u8, Issue> {
                 || report.summary(),
             )
             .map_err(|_| Issue::new(ErrorKind::Io, "stdout", "Cannot write the cluster report."))?;
-            return Ok(if report.passed { 0 } else { 3 });
+            return Ok(report.exit_code());
         }
         Action::Build {
             input,

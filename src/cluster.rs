@@ -99,6 +99,8 @@ pub struct Report {
     error: Option<Fault>,
     cleanup: Cleanup,
     failures: Vec<Failure>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    finalization_error: Option<Fault>,
     server: Option<sql::Server>,
     native: Option<native::Evidence>,
     compose: Option<compose::Evidence>,
@@ -112,14 +114,21 @@ pub struct Report {
 }
 
 impl Report {
+    pub fn exit_code(&self) -> u8 {
+        if self.passed { 0 } else { 3 }
+    }
+
     pub fn summary(&self) -> String {
         let location = match self.evidence_parent_levels.as_slice() {
             [] => String::new(),
             [level] => format!(" (ancestor {level} of output_root)"),
             levels => format!(" (candidate ancestors of output_root {levels:?})"),
         };
+        let finalization = self.finalization_error.map_or_else(String::new, |e| {
+            format!("\nSupervisor finalization failed (scope unlock) · {e:?}")
+        });
         format!(
-            "PostgreSQL {} provisioning · {:?} · {:?}\nCleanup {:?} · {:?}\nEvidence {}{location}\nNo benchmark sample.",
+            "PostgreSQL {} provisioning · {:?} · {:?}\nCleanup {:?} · {:?}{finalization}\nEvidence {}{location}\nNo benchmark sample.",
             self.backend,
             self.execution,
             self.error,
@@ -146,7 +155,9 @@ impl Report {
                 additional: rest.iter().map(|f| f.resource).collect(),
             };
         }
-        self.passed = self.error.is_none() && self.cleanup == Cleanup::Released;
+        self.passed = self.error.is_none()
+            && self.cleanup == Cleanup::Released
+            && self.finalization_error.is_none();
     }
     fn primary(&mut self, cause: Fault) {
         self.execution = cause.execution();
@@ -540,6 +551,7 @@ pub(crate) fn with_cluster(
             Cleanup::NotAcquired
         },
         failures: Vec::new(),
+        finalization_error: None,
         server: None,
         native: None,
         compose: None,
@@ -606,10 +618,13 @@ pub(crate) fn with_cluster(
             .report
             .compose
             .clone_from(&lease.journal.state.compose);
-        // Release has finished all durable work, including any unresolved
-        // snapshot. An unlock failure must not replace the primary error.
+        // Only Journal::release success confirms publication and witness
+        // removal. The last snapshot alone cannot establish either fact.
         if let Err(e) = lease.journal.close() {
-            lease.report.failed(Resource::Directory, e);
+            lease.report.finalization_error = Some(e);
+            if lease.report.cleanup != Cleanup::Released {
+                lease.report.failed(Resource::Directory, e);
+            }
         }
         Ok(())
     })();

@@ -544,7 +544,11 @@ impl Lease<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{cell::Cell, process::Stdio};
+    use rustix::{
+        fs::{OFlags, fcntl_getfl, fcntl_setfl},
+        process::{WaitId, WaitIdOptions, waitid},
+    };
+    use std::{cell::Cell, io::Write, process::Stdio};
 
     #[test]
     fn stopping_is_only_for_shutdown() {
@@ -581,7 +585,7 @@ mod tests {
     }
 
     pub(super) fn after_open(lease: &mut Lease<'_>) -> Result<()> {
-        if EXIT_AFTER_OPEN.replace(false) {
+        if EXIT_AFTER_OPEN.get() {
             let child = lease.server.as_mut().unwrap();
             drop(child.stdin.take());
             // waitid with NOWAIT leaves the actual reap to stop_native.
@@ -591,13 +595,67 @@ mod tests {
                 }
                 thread::sleep(Duration::from_millis(1));
             }
+            EXIT_AFTER_OPEN.set(false);
         }
         Ok(())
     }
 
-    #[test]
-    fn exit_between_pidfd_and_recheck_is_reaped() {
-        use rustix::process::{WaitId, WaitIdOptions, waitid};
+    // A successful spawn alone does not establish that cat is ready. Keep
+    // stdin open after the echo so only after_open can trigger its exit.
+    fn echo(child: &mut Child, deadline: Instant) -> Result<()> {
+        let stdout = child.stdout.as_ref().ok_or(Fault::Helper)?;
+        let flags = fcntl_getfl(stdout).map_err(|_| Fault::Io)?;
+        fcntl_setfl(stdout, flags | OFlags::NONBLOCK).map_err(|_| Fault::Io)?;
+        child.stdin.as_mut().ok_or(Fault::Helper)?.write_all(b"!")?;
+        let mut byte = [0];
+        loop {
+            if Instant::now() >= deadline {
+                return Err(Fault::Deadline);
+            }
+            if process::finished(child)? {
+                return Err(Fault::Startup);
+            }
+            match child.stdout.as_mut().unwrap().read(&mut byte) {
+                Ok(1) if byte == *b"!" => return Ok(()),
+                Ok(_) => return Err(Fault::Helper),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    // Cover failed setup and panics too. The nominal test must prove that
+    // stop_native reaped the child before this fallback gets control.
+    struct TestServer<'a>(Lease<'a>);
+
+    impl Drop for TestServer<'_> {
+        fn drop(&mut self) {
+            let child = self.0.server.as_mut().unwrap();
+            if matches!(child.try_wait(), Ok(None)) {
+                drop(child.stdin.take());
+                let _ = child.kill();
+                let until = Instant::now() + Duration::from_secs(5);
+                while matches!(child.try_wait(), Ok(None)) && Instant::now() < until {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            if !self.0.releasing {
+                self.0.release();
+            }
+        }
+    }
+
+    fn assert_reaped(pid: Pid) {
+        let reaped = waitid(
+            WaitId::Pid(pid),
+            WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+        );
+        assert!(matches!(reaped, Err(rustix::io::Errno::CHILD)));
+    }
+
+    fn with_test_server(exe: &Path, test: impl FnOnce(&mut Lease<'_>)) {
         let dir = tempfile::tempdir().unwrap();
         let input = crate::cluster::tests::input(dir.path());
         let cancel = AtomicBool::new(true);
@@ -614,23 +672,13 @@ mod tests {
         let data = journal.work.join("data");
         fs::create_dir(data.join("global")).unwrap();
         fs::write(data.join("global/pg_control"), 123u64.to_ne_bytes()).unwrap();
-        let exe = Path::new("/usr/bin/cat");
         let server = command(exe, &data, &journal.state.token)
             .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        journal.state.native = Some(Evidence {
-            launched: true,
-            tools: BTreeMap::from([("postgres".into(), tool(exe).unwrap())]),
-            postmaster: Process::read(server.id()).unwrap(),
-            control_id: Some(123),
-            ..Evidence::default()
-        });
-        journal.state.reference = Some(sql::Stamp {
-            system_identifier: 123,
-            started: 1234,
-        });
-        let mut lease = Lease {
+        let pid = Pid::from_child(&server);
+        let mut guarded = TestServer(Lease {
             input: &input,
             cancel: &cancel,
             deadline,
@@ -640,26 +688,61 @@ mod tests {
             route: None,
             docker_root: None,
             report: &mut report,
-        };
-        SEND_ATTEMPTED.set(false);
-        EXIT_AFTER_OPEN.set(true);
-        lease.release();
-        let mut child = lease.server.take().unwrap();
-        let reaped = waitid(
-            WaitId::Pid(Pid::from_child(&child)),
-            WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
-        );
-        let exit = child.try_wait().unwrap();
-        if exit.is_none() {
-            drop(child.stdin.take());
-            child.wait().unwrap();
-        }
-        assert!(!EXIT_AFTER_OPEN.get());
-        assert!(!SEND_ATTEMPTED.get());
-        assert!(matches!(reaped, Err(rustix::io::Errno::CHILD)));
-        assert!(exit.unwrap().success());
-        assert_eq!(lease.report.cleanup, Cleanup::Released);
-        assert!(!lease.journal.work.exists());
+        });
+        test(&mut guarded.0);
+        drop(guarded);
+        assert_reaped(pid);
+    }
+
+    #[test]
+    fn pidfd_barrier_rejects_early_exit() {
+        with_test_server(Path::new("/usr/bin/true"), |lease| {
+            let err = echo(lease.server.as_mut().unwrap(), lease.deadline).unwrap_err();
+            // Either pipe can close first, or waitid can see the exit first.
+            assert!(matches!(err, Fault::Startup | Fault::Helper | Fault::Io));
+        });
+    }
+
+    #[test]
+    fn pidfd_barrier_timeout_reaps_the_waiting_child() {
+        with_test_server(Path::new("/usr/bin/cat"), |lease| {
+            assert_eq!(
+                echo(lease.server.as_mut().unwrap(), Instant::now()),
+                Err(Fault::Deadline)
+            );
+        });
+    }
+
+    #[test]
+    fn exit_between_pidfd_and_recheck_is_reaped() {
+        let exe = Path::new("/usr/bin/cat");
+        with_test_server(exe, |lease| {
+            let child = lease.server.as_mut().unwrap();
+            echo(child, lease.deadline).unwrap();
+            lease.journal.state.native = Some(Evidence {
+                launched: true,
+                tools: BTreeMap::from([("postgres".into(), tool(exe).unwrap())]),
+                postmaster: Process::read(child.id()).unwrap(),
+                control_id: Some(123),
+                ..Evidence::default()
+            });
+            lease.journal.state.reference = Some(sql::Stamp {
+                system_identifier: 123,
+                started: 1234,
+            });
+            lease.postmaster().unwrap();
+            SEND_ATTEMPTED.set(false);
+            EXIT_AFTER_OPEN.set(true);
+            lease.release();
+            assert!(!EXIT_AFTER_OPEN.get());
+            assert!(!SEND_ATTEMPTED.get());
+            let child = lease.server.as_mut().unwrap();
+            // Check before try_wait or the guard can reap on our behalf.
+            assert_reaped(Pid::from_child(child));
+            assert!(child.try_wait().unwrap().unwrap().success());
+            assert_eq!(lease.report.cleanup, Cleanup::Released);
+            assert!(!lease.journal.work.exists());
+        });
     }
 
     #[test]

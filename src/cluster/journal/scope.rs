@@ -78,6 +78,12 @@ struct DirectoryLock {
 
 impl DirectoryLock {
     fn acquire(file: File) -> Result<Self> {
+        #[cfg(test)]
+        if lock_tests::FAIL_LOCK.take() {
+            return Err(Self::failure(fs::TryLockError::Error(
+                io::ErrorKind::PermissionDenied.into(),
+            )));
+        }
         file.try_lock().map_err(Self::failure)?;
         let lock = Self { file, held: true };
         #[cfg(test)]
@@ -311,6 +317,10 @@ impl Scope {
             self.validate()?;
             #[cfg(test)]
             tests::interrupt("before-unpin");
+            #[cfg(test)]
+            if lock_tests::FAIL_UNPIN.take() {
+                return Err(Fault::Directory);
+            }
             fs::remove_file(witness_path(self.parent()))?;
             #[cfg(test)]
             tests::interrupt("after-unlink");
@@ -577,6 +587,8 @@ mod lock_tests {
     thread_local! {
         static KEEP_COPY: Cell<bool> = const { Cell::new(false) };
         static COPY: Cell<Option<File>> = const { Cell::new(None) };
+        pub(super) static FAIL_LOCK: Cell<bool> = const { Cell::new(false) };
+        pub(super) static FAIL_UNPIN: Cell<bool> = const { Cell::new(false) };
         pub(super) static FAIL_UNLOCK: Cell<bool> = const { Cell::new(false) };
     }
 
@@ -681,8 +693,69 @@ mod lock_tests {
             DirectoryLock::failure(fs::TryLockError::WouldBlock),
             Fault::ActiveOwner
         );
-        let error = fs::TryLockError::Error(io::ErrorKind::PermissionDenied.into());
-        assert_eq!(DirectoryLock::failure(error), Fault::Io);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let input = input(root);
+        let refused = |expected| {
+            let denied = check(&input, &AtomicBool::new(false), None);
+            assert_eq!(denied.error, Some(expected));
+            assert_eq!(denied.cleanup, Cleanup::Unverified);
+            assert!(denied.run_id.is_none() && denied.native.is_none());
+            assert_eq!(denied.exit_code(), 3);
+            assert!(denied.finalization_error.is_none());
+            assert_eq!(journals(root), 0);
+            assert!(!witness_path(root).exists());
+        };
+        let owner = Scope::open(&input, root, 1, true).unwrap();
+        refused(Fault::ActiveOwner);
+        assert!(matches!(
+            Scope::open(&input, root, 1, false),
+            Err(Fault::ActiveOwner)
+        ));
+        owner.unlock().unwrap();
+        FAIL_LOCK.set(true);
+        refused(Fault::Io);
+        Scope::open(&input, root, 1, false)
+            .unwrap()
+            .unlock()
+            .unwrap();
+    }
+
+    fn journals(root: &Path) -> usize {
+        fs::read_dir(root.join(SCOPE))
+            .unwrap()
+            .filter(|entry| entry.as_ref().unwrap().path().join(LOG).is_file())
+            .count()
+    }
+
+    fn evidence(run: &Path) -> [(FileId, Stamp, Digest256); 2] {
+        [LOG, receipt::NAME].map(|name| {
+            let path = run.join(name);
+            let m = path.symlink_metadata().unwrap();
+            (
+                FileId::from(&m),
+                Stamp::from(&m),
+                Digest256::of(&fs::read(path).unwrap()),
+            )
+        })
+    }
+
+    fn late_error(report: &Report) -> serde_json::Value {
+        assert_eq!(report.exit_code(), 3);
+        assert_eq!(report.cleanup, Cleanup::Released);
+        assert!(report.failures.is_empty());
+        assert!(report.summary().contains("Cleanup Released"));
+        assert!(
+            report
+                .summary()
+                .contains("Supervisor finalization failed (scope unlock) · Io")
+        );
+        let json = serde_json::to_value(report).unwrap();
+        assert_eq!(json["cleanup"], "released");
+        assert_eq!(json["finalization_error"], "io");
+        assert_eq!(json["passed"], false);
+        assert_eq!(json["benchmark_sample"], false);
+        json
     }
 
     #[test]
@@ -695,21 +768,106 @@ mod lock_tests {
         let report = check(&input, &AtomicBool::new(false), None);
         CANCEL_AT.set(None);
         assert_eq!(report.error, Some(Fault::Cancelled));
-        assert!(matches!(
-            report.failures.as_slice(),
-            [Failure {
-                resource: Resource::Directory,
-                cause: Fault::Io
-            }]
-        ));
         assert!(!report.passed && !report.benchmark_sample);
-        assert!(
-            root.join(report.evidence.unwrap())
-                .join(receipt::NAME)
-                .is_file()
-        );
+        let run = root.join(report.evidence.as_ref().unwrap());
+        let original = evidence(&run);
+        assert!(report.native.is_none() && !run.join("work").exists());
+        assert_eq!(journals(root), 1);
         assert!(!witness_path(root).exists());
-        let retry = check(&input, &AtomicBool::new(false), report.run_id.as_deref());
-        assert!(retry.passed);
+        // FAIL_UNLOCK fires after the kernel released the lock. Check the
+        // actual lock and attempt normal acquisition before any recovery.
+        Scope::open(&input, root, 1, false)
+            .unwrap()
+            .unlock()
+            .unwrap();
+        let next = check(&input, &AtomicBool::new(false), None);
+        assert!(next.run_id.is_some() && next.run_id != report.run_id);
+        assert_eq!(next.error, Some(Fault::MissingTool));
+        assert!(next.native.is_some());
+        assert_eq!(next.cleanup, Cleanup::Released);
+        assert_eq!(journals(root), 2);
+        assert!(!witness_path(root).exists());
+        assert!(original == evidence(&run));
+        let json = late_error(&report);
+        assert_eq!(json["execution"], "cancelled");
+        assert_eq!(json["error"], "cancelled");
+        assert!(report.summary().contains("Cancelled"));
+        for _ in 0..2 {
+            let retry = check(&input, &AtomicBool::new(false), report.run_id.as_deref());
+            assert!(retry.passed);
+            assert_eq!(retry.exit_code(), 0);
+            assert_eq!(retry.original_error, Some(Fault::Cancelled));
+            assert!(!retry.summary().contains("finalization"));
+            assert!(
+                serde_json::to_value(&retry)
+                    .unwrap()
+                    .get("finalization_error")
+                    .is_none()
+            );
+            assert_eq!(journals(root), 2);
+            assert!(original == evidence(&run));
+        }
+    }
+
+    #[test]
+    fn finalization_alone_fails_an_otherwise_successful_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let input = input(root);
+        let cancel = AtomicBool::new(false);
+        let first = check(&input, &cancel, None);
+        assert_eq!(first.error, Some(Fault::MissingTool));
+        let run = root.join(first.evidence.unwrap());
+        let original = evidence(&run);
+        FAIL_UNLOCK.set(true);
+        let recovery = check(&input, &cancel, first.run_id.as_deref());
+        let json = late_error(&recovery);
+        assert_eq!(json["execution"], "succeeded");
+        assert!(json["error"].is_null());
+        assert_eq!(json["original_error"], "missing_tool");
+        assert!(recovery.summary().contains("Succeeded"));
+        let next = check(&input, &cancel, None);
+        assert_eq!(next.error, Some(Fault::MissingTool));
+        assert_ne!(next.run_id, first.run_id);
+        assert_eq!(journals(root), 2);
+        assert!(original == evidence(&run));
+    }
+
+    #[test]
+    fn failed_witness_removal_and_unlock_still_block_reuse() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let input = input(root);
+        let cancel = AtomicBool::new(false);
+        FAIL_UNPIN.set(true);
+        FAIL_UNLOCK.set(true);
+        let first = check(&input, &cancel, None);
+        let run = root.join(first.evidence.as_ref().unwrap());
+        // Even a published receipt cannot clear a remaining witness.
+        let original = evidence(&run);
+        let blocked = check(&input, &cancel, None);
+        let pin = read_witness(&witness_path(root)).unwrap();
+        let recovery = check(&input, &cancel, first.run_id.as_deref());
+        assert!(recovery.passed && !witness_path(root).exists());
+        assert_eq!(first.error, Some(Fault::MissingTool));
+        assert_eq!(first.exit_code(), 3);
+        assert!(!first.passed);
+        let json = serde_json::to_value(&first).unwrap();
+        assert_eq!(json["cleanup"]["failed"]["first"], "directory");
+        assert_eq!(
+            json["failures"],
+            serde_json::json!([
+                {"resource":"directory","cause":"directory"},
+                {"resource":"directory","cause":"io"}
+            ])
+        );
+        assert_eq!(json["finalization_error"], "io");
+        assert_eq!(blocked.error, Some(Fault::PendingRecovery));
+        assert_eq!(blocked.cleanup, Cleanup::Unverified);
+        assert_eq!(blocked.run_id, first.run_id);
+        assert_eq!(blocked.run_id, Some(pin.run));
+        assert!(blocked.native.is_none());
+        assert_eq!(journals(root), 1);
+        assert!(original == evidence(&run));
     }
 }
