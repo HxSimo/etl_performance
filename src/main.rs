@@ -52,6 +52,20 @@ enum Action {
     Workload(workload_cli::Command),
     /// Inspect local prerequisites offline without starting services.
     Doctor(Input),
+    /// Prepare, certify and release exactly one source without ETL.
+    Fixture {
+        #[command(flatten)]
+        input: Input,
+        /// Replace the plan widths with a source recipe or suite.
+        #[arg(long, conflicts_with_all = ["matrix", "width"], value_name = "FILE")]
+        workload: Option<PathBuf>,
+        /// Select a matrix by file and full variant ID.
+        #[arg(long, conflicts_with = "width", value_name = "FILE")]
+        matrix: Option<PathBuf>,
+        /// Full SHA-256 ID from workload inspect.
+        #[arg(long, value_name = "ID")]
+        variant: Option<String>,
+    },
     /// Provision, verify and release one isolated cluster without ETL.
     Cluster {
         #[command(flatten)]
@@ -272,6 +286,15 @@ fn execute(cli: Cli) -> Result<u8, Issue> {
             return workload_cli::with_plan(file, &resolved, cli.json);
         }
         Action::Workload(command) => return workload_cli::execute(command, cli.json),
+        Action::Fixture {
+            input,
+            workload,
+            matrix,
+            variant,
+        } => {
+            let resolved = local::load_isolated(&input.path, input.overrides)?;
+            return workload_cli::fixture(&resolved, workload, matrix, variant, cli.json);
+        }
         Action::Doctor(i) => (i, true),
         Action::Cluster { input, recover } => {
             let input = if recover.is_some() {

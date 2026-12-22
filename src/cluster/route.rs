@@ -19,7 +19,7 @@ pub(crate) struct Session<'a> {
 
 struct Channel<'a> {
     child: &'a mut Child,
-    progress: &'a mut dyn FnMut() -> Result<bool>,
+    progress: &'a mut dyn FnMut(Option<u64>) -> Result<bool>,
     remaining: usize,
 }
 
@@ -37,16 +37,45 @@ impl Session<'_> {
     pub(super) fn exchange(&mut self, command: fixture::Command<'_>) -> Result<Vec<u8>> {
         self.channel.control(command.bytes())
     }
+    pub(super) fn copy(
+        &mut self,
+        command: fixture::Command<'_>,
+        reader: &mut fixture::Reader<'_>,
+    ) -> Result<()> {
+        self.channel
+            .drive(command.bytes(), Some(reader.relay_limit()), |chunk| {
+                reader.feed(chunk)
+            })
+    }
 }
 
 impl Channel<'_> {
-    // Exactly one LF-terminated control record per request. A data stream
-    // will need its own decoder and quota, never an enlarged control buffer.
-    fn control(&mut self, mut request: &[u8]) -> Result<Vec<u8>> {
+    // Control and COPY share nonblocking progress, never a capture buffer.
+    fn control(&mut self, request: &[u8]) -> Result<Vec<u8>> {
         let mut line = Vec::new();
+        self.drive(request, None, |chunk| {
+            line.extend_from_slice(chunk);
+            if let Some(end) = chunk.iter().position(|b| *b == b'\n') {
+                if end + 1 != chunk.len() {
+                    return Err(Fault::Transport);
+                }
+                line.pop();
+                return Ok(true);
+            }
+            Ok(false)
+        })?;
+        Ok(line)
+    }
+
+    fn drive(
+        &mut self,
+        mut request: &[u8],
+        data: Option<u64>,
+        mut receive: impl FnMut(&[u8]) -> Result<bool>,
+    ) -> Result<()> {
         let mut chunk = [0; 8192];
         loop {
-            let mut advanced = (self.progress)()?;
+            let mut advanced = (self.progress)(data)?;
             if !request.is_empty() {
                 let input = self.child.stdin.as_mut().ok_or(Fault::Transport)?;
                 match input.write(request) {
@@ -63,14 +92,15 @@ impl Channel<'_> {
             match output.read(&mut chunk) {
                 Ok(0) => return Err(Fault::Transport),
                 Ok(n) => {
-                    self.remaining = self.remaining.checked_sub(n).ok_or(Fault::Transport)?;
-                    line.extend_from_slice(&chunk[..n]);
-                    if let Some(end) = chunk[..n].iter().position(|b| *b == b'\n') {
-                        if end + 1 != n || !request.is_empty() {
-                            return Err(Fault::Transport);
-                        }
-                        line.pop();
-                        return Ok(line);
+                    if data.is_none() {
+                        self.remaining = self.remaining.checked_sub(n).ok_or(Fault::Transport)?;
+                    }
+                    if receive(&chunk[..n])? {
+                        return if request.is_empty() {
+                            Ok(())
+                        } else {
+                            Err(Fault::Transport)
+                        };
                     }
                 }
                 Err(e) if retry(&e) => {
@@ -139,17 +169,29 @@ impl Diagnostic {
 #[derive(Default)]
 struct Direction {
     pending: Vec<u8>,
-    transferred: usize,
+    transferred: u64,
+    data_bytes: u64,
 }
 
 impl Direction {
-    fn pump(&mut self, mut from: impl Read, mut to: impl Write) -> io::Result<()> {
+    fn pump(
+        &mut self,
+        mut from: impl Read,
+        mut to: impl Write,
+        data: Option<u64>,
+    ) -> io::Result<()> {
+        let (counter, limit) = match data {
+            Some(max) => (&mut self.data_bytes, max),
+            None => (&mut self.transferred, 512 * 1024),
+        };
         if self.pending.is_empty() {
             let mut buf = [0; 8192];
             let n = from.read(&mut buf)?;
-            if n == 0 || self.transferred + n > 512 * 1024 {
+            if n == 0 || n as u64 > limit.saturating_sub(*counter) {
                 return Err(io::ErrorKind::InvalidData.into());
             }
+            // Charge the read once, even if a short write spans two phases.
+            *counter += n as u64;
             self.pending.extend_from_slice(&buf[..n]);
         }
         let n = to.write(&self.pending)?;
@@ -157,7 +199,6 @@ impl Direction {
             return Err(io::ErrorKind::WriteZero.into());
         }
         self.pending.drain(..n);
-        self.transferred += n;
         Ok(())
     }
 }
@@ -185,7 +226,7 @@ impl Relay {
         })
     }
 
-    fn poll(&mut self, listener: &UnixListener) -> Result<bool> {
+    fn poll(&mut self, listener: &UnixListener, data: Option<u64>) -> Result<bool> {
         if self.client.is_none() {
             match listener.accept() {
                 Ok((client, _)) => {
@@ -199,8 +240,8 @@ impl Relay {
         let client = self.client.as_ref().ok_or(Fault::Transport)?;
         let mut moved = false;
         for result in [
-            self.request.pump(client, &self.host),
-            self.response.pump(&self.host, client),
+            self.request.pump(client, &self.host, None),
+            self.response.pump(&self.host, client, data),
         ] {
             match result {
                 Ok(()) => moved = true,
@@ -247,17 +288,17 @@ impl Lease<'_> {
             let mut stderr = child.stderr.take().ok_or(Fault::Transport)?;
             nonblocking(&stderr)?;
             let mut diagnostic = Diagnostic::default();
-            let mut progress = |lease: &mut Self, relay: &mut Option<Relay>| {
+            let mut progress = |lease: &mut Self, relay: &mut Option<Relay>, data| {
                 diagnostic.drain(&mut stderr)?;
                 lease.guard()?;
                 match relay {
-                    Some(r) => r.poll(lease.route.as_ref().ok_or(Fault::Transport)?),
+                    Some(r) => r.poll(lease.route.as_ref().ok_or(Fault::Transport)?, data),
                     None => Ok(false),
                 }
             };
             let mut inspection = Channel {
                 child,
-                progress: &mut || progress(lease, &mut relay),
+                progress: &mut |data| progress(lease, &mut relay, data),
                 remaining: 256 * 1024,
             };
             let bytes = inspection.control(&[])?;
@@ -280,7 +321,7 @@ impl Lease<'_> {
                 database: verified.database.ok_or(Fault::Catalog)?,
                 channel: Channel {
                     child,
-                    progress: &mut || progress(lease, &mut relay),
+                    progress: &mut |data| progress(lease, &mut relay, data),
                     remaining,
                 },
             });
@@ -301,6 +342,10 @@ impl Lease<'_> {
             process::capture(child, |_, extra| {
                 lease.guard()?;
                 diagnostic.drain(&mut stderr)?;
+                if let Some(code) = diagnostic.sqlstate() {
+                    lease.report.sqlstate = Some(code);
+                    return Err(Fault::Fixture);
+                }
                 if !extra.is_empty() {
                     return Err(Fault::Transport);
                 }
@@ -326,14 +371,45 @@ mod tests {
     fn relay_retains_short_writes_and_enforces_one_cumulative_limit() {
         let mut d = Direction::default();
         let mut sink = [0; 3];
-        d.pump(&b"abcdef"[..], &mut sink[..]).unwrap();
+        d.pump(&b"abcdef"[..], &mut sink[..], None).unwrap();
         assert_eq!(&sink, b"abc");
-        d.pump(io::empty(), &mut sink[..]).unwrap();
+        d.pump(io::empty(), &mut sink[..], None).unwrap();
         assert_eq!(&sink, b"def");
         d.transferred = 512 * 1024 - 1;
-        d.pump(&b"x"[..], io::sink()).unwrap();
-        assert!(d.pump(&b"x"[..], io::sink()).is_err());
-        assert!(Direction::default().pump(io::empty(), io::sink()).is_err());
+        d.pump(&b"x"[..], io::sink(), None).unwrap();
+        assert!(d.pump(&b"x"[..], io::sink(), None).is_err());
+        let mut partial = Direction {
+            transferred: 512 * 1024,
+            ..Direction::default()
+        };
+        partial
+            .pump(&b"ab"[..], &mut [0u8; 1][..], Some(2))
+            .unwrap();
+        partial.pump(io::empty(), io::sink(), None).unwrap();
+        assert_eq!((partial.transferred, partial.data_bytes), (512 * 1024, 2));
+        assert!(partial.pump(&b"x"[..], io::sink(), Some(2)).is_err());
+        assert!(
+            Direction::default()
+                .pump(io::empty(), io::sink(), None)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn data_response_budget_never_replenishes_control_quota() {
+        let mut d = Direction {
+            transferred: 512 * 1024 - 1,
+            ..Direction::default()
+        };
+        let block = [1u8; 8192];
+        let limit = 65 * 8192;
+        for _ in 0..65 {
+            d.pump(&block[..], io::sink(), Some(limit)).unwrap();
+        }
+        assert_eq!(d.data_bytes, limit);
+        assert!(d.pump(&b"x"[..], io::sink(), Some(limit)).is_err());
+        d.pump(&b"x"[..], io::sink(), None).unwrap();
+        assert!(d.pump(&b"x"[..], io::sink(), None).is_err());
     }
 
     #[test]
@@ -371,7 +447,7 @@ mod completion {
         nonblocking(child.stdout.as_ref().unwrap()).unwrap();
         let mut channel = Channel {
             child,
-            progress: &mut || budget.check().map(|_| false),
+            progress: &mut |_| budget.check().map(|_| false),
             remaining: 256 * 1024,
         };
         assert_eq!(channel.control(&[]).unwrap(), b"finished");

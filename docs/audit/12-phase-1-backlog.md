@@ -63,7 +63,7 @@ The [risk assessment](11-risk-assessment.md) maps to the following work. See the
 - **Tests** — Duplicate or missing key, off-by-one array, scalar/list distinction, null element, schema mismatch, stale OID, zero-row control and repeatability.
 - **Deliverables** — Fixture module, golden small vectors, generated source manifest and SQL hash.
 
-**Partial implementation · 1D.2.** The [TOML resolver, SQL compiler and preparation protocol](../workloads.md) support offline selection and one fresh source per explicit variant. The intermediate description records the load hash, verified schema and publication, settings and footprint. Exact count, ordered key and cell verification and the observed logical digest remain open for 1D.3.
+**Implemented through 1D.3.** The [fixture command and opt-in qualification](../workloads.md#streaming-certification--1d3) certify one selected source in its original lease. Inspect the smoke suite offline, then run each backend test separately. Five suite variants require twenty isolated reconstructions, including eight for the two 256-byte BYTEA masks. Compare full IDs, schema and input hashes, load SQL and encoding-v1 digests. Require all four families, the runtime recipe and its matrix, historical widths, substitution rejection and confirmed release on each backend. Mark unavailable prerequisites blocked. A 48-variant preview, a prepared catalog and an incomplete stream establish no complete-grid certification. Capacity checks at 100,000 rows remain outside timing. Task 6 still owns ETL execution.
 
 ## 6 · Supervise stock COPY and capture native reports
 

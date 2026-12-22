@@ -167,6 +167,9 @@ struct Mock {
     requests: Vec<String>,
 }
 impl Control for Mock {
+    fn copy(&mut self, _: Command<'_>, _: &mut Reader<'_>) -> Result<()> {
+        panic!("no data read expected")
+    }
     fn exchange(&mut self, command: Command<'_>) -> Result<Vec<u8>> {
         self.requests.push(command.0.into());
         self.responses.pop_front().unwrap()
@@ -400,4 +403,219 @@ fn profiles_constrain_matrix_rows_without_changing_the_data() {
         "{error}"
     );
     assert!(!dir.path().join(".etl-pg").exists());
+}
+
+#[test]
+fn same_schema_manifest_sql_and_row_axis_substitutions_fail_before_read() {
+    let input = input();
+    let s = selection(&input, "matrices/bytea-smoke.toml");
+    let [a, b] = s.variants() else { panic!() };
+    let prep = Preparation::compile(&input, &s).unwrap();
+    let mut left = prep.program(Some(a.id())).unwrap();
+    let mut right = prep.program(Some(b.id())).unwrap();
+    assert!(!left.matches(b, right.load_sql_sha256()));
+    assert!(!right.matches(a, left.load_sql_sha256()));
+    std::mem::swap(&mut left.description, &mut right.description);
+    let cancel = AtomicBool::new(true);
+    assert!(left.certify(&cancel).is_err());
+    assert!(right.certify(&cancel).is_err());
+    let preview =
+        local::resolve_file(Path::new("plans/preview.toml"), Overrides::default()).unwrap();
+    let grid = selection(&preview, "matrices/bytea-size-null.toml");
+    for v in grid.variants() {
+        for i in [1, 7, v.rows()] {
+            let row = v.row(i).unwrap();
+            assert_eq!(row[0], Cell::Bigint(i.into()));
+            if let Cell::Bytea(bytes) = &row[1] {
+                assert_eq!(
+                    json!(bytes.len()),
+                    json!(v.coordinates()["columns.payload.size_bytes"])
+                );
+            }
+        }
+    }
+    let mut program = Preparation::compile(&preview, &grid)
+        .unwrap()
+        .program(Some(grid.variants()[0].id()))
+        .unwrap();
+    program.load = program
+        .load
+        .replace("generate_series(1, 10000)", "generate_series(1, 1000000)");
+    program.description.load_sql_sha256 = Digest256::of(program.load.as_bytes());
+    assert!(program.certify(&cancel).is_err());
+}
+
+#[test]
+fn locked_recheck_rejects_replaced_relation_or_publication_before_copy() {
+    let input = input();
+    let s = selection(&input, "workloads/historical/int4-array.toml");
+    let p = Preparation::compile(&input, &s)
+        .unwrap()
+        .program(None)
+        .unwrap();
+    for path in ["/database_oid", "/oid", "/publication/oid"] {
+        let mut stale = catalog();
+        *stale.pointer_mut(path).unwrap() = json!(123);
+        let mut client = Mock {
+            responses: [
+                Ok(b"committed:42".to_vec()),
+                Ok(b"analyzed".to_vec()),
+                Ok(b"published:43".to_vec()),
+                Ok(serde_json::to_vec(&catalog()).unwrap()),
+                Ok(serde_json::to_vec(&stale).unwrap()),
+            ]
+            .into(),
+            requests: vec![],
+        };
+        let mut live = p
+            .materialize(&mut client, &database(), &mut Stage::Acquisition)
+            .unwrap();
+        assert_eq!(live.recheck(&p), Err(Fault::Catalog));
+        assert!(client.requests[3].contains("REPEATABLE READ READ ONLY"));
+        assert_eq!(client.requests.len(), 5);
+    }
+}
+
+#[test]
+fn binary_temporal_decimal_and_array_domains_are_exact() {
+    use crate::workloads::{Column, DataType as T, Rule};
+    let mut c = Column {
+        name: "x".into(),
+        kind: T::Timestamptz,
+        primary_key: false,
+        nullable: false,
+        null_ppm: 0,
+        rule: Rule::TimeSequence { start: 0, step: 1 },
+    };
+    for us in [-1_i64, 0, 1, 946_684_800_000_000] {
+        let raw = (us - 946_684_800_000_000).to_be_bytes();
+        assert_eq!(binary::decode(&c, &raw), Ok(Cell::Timestamptz(us)));
+    }
+    assert!(binary::decode(&c, &i64::MAX.to_be_bytes()).is_err());
+    c.kind = T::Timestamp;
+    assert_eq!(
+        binary::decode(&c, &0_i64.to_be_bytes()),
+        Ok(Cell::Timestamp(946_684_800_000_000))
+    );
+    c.kind = T::Date;
+    assert_eq!(
+        binary::decode(&c, &(-10958_i32).to_be_bytes()),
+        Ok(Cell::Date(-1))
+    );
+    c.kind = T::Numeric {
+        precision: 5,
+        scale: 2,
+    };
+    let dec = |shorts: &[i16]| {
+        binary::decode(
+            &c,
+            &shorts
+                .iter()
+                .flat_map(|x| x.to_be_bytes())
+                .collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(
+        dec(&[2, 0, 0x4000, 2, 123, 4500]),
+        Ok(Cell::Numeric {
+            units: -12345,
+            scale: 2
+        })
+    );
+    for invalid in [
+        &[2, 0, 0, 2, 123, 4501][..],
+        &[1, 0, 0, 3, 1],
+        &[1, 0, 0, 2, 1000],
+        &[1, 0, -1, 2, 1],
+        &[1, 0, 0, 2, 10000],
+    ] {
+        assert!(dec(invalid).is_err());
+    }
+    c.kind = T::Int4Array;
+    c.rule = Rule::Array {
+        min_length: 0,
+        max_length: 4,
+        element_null_ppm: 1,
+    };
+    let list = |ints: &[i32]| {
+        binary::decode(
+            &c,
+            &ints
+                .iter()
+                .flat_map(|x| x.to_be_bytes())
+                .collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(list(&[0, 0, 23]), Ok(Cell::Int4Array(vec![])));
+    let good = [1, 1, 23, 2, 1, -1, 4, 0];
+    assert_eq!(list(&good), Ok(Cell::Int4Array(vec![None, Some(0)])));
+    for (i, n) in [
+        (0, 2),
+        (1, 0),
+        (2, 25),
+        (3, 0),
+        (3, i32::MAX),
+        (4, 0),
+        (5, -2),
+        (6, 3),
+    ] {
+        let mut bad = good;
+        bad[i] = n;
+        assert!(list(&bad).is_err());
+    }
+}
+
+#[test]
+fn binary_stream_requires_complete_header_records_trailer_and_ack() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("two.toml");
+    fs::write(
+        &file,
+        include_str!("../../../workloads/reference/narrow.toml").replace("100000", "2"),
+    )
+    .unwrap();
+    let s = Selection::resolve(Source::File(&file), None).unwrap();
+    let v = s.single(None).unwrap();
+    assert_eq!(v.rows(), 2);
+    let limits = Limits::new(v).unwrap();
+    let mut wire = b"PGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0".to_vec();
+    for i in 1..=2i32 {
+        wire.extend(2i16.to_be_bytes());
+        wire.extend(8i32.to_be_bytes());
+        wire.extend(i64::from(i).to_be_bytes());
+        wire.extend(4i32.to_be_bytes());
+        wire.extend(i.to_be_bytes());
+    }
+    wire.extend(b"\xff\xffcopy_complete\n");
+    for size in 1..=wire.len() {
+        let mut reader = Reader::new(v, limits);
+        for chunk in wire.chunks(size) {
+            reader.feed(chunk).unwrap();
+        }
+        let result = reader.finish(&mut None).unwrap();
+        assert_eq!(result.copy_bytes, 65);
+        assert!(result.proof.matches(v));
+    }
+    for end in 0..wire.len() {
+        let mut reader = Reader::new(v, limits);
+        assert!(!reader.feed(&wire[..end]).unwrap());
+        assert!(reader.finish(&mut None).is_err());
+    }
+    for index in [0, 11, 18, 20, 21, 24, 32, 40, 63, 66, wire.len() - 1] {
+        let mut corrupt = wire.clone();
+        corrupt[index] ^= 1;
+        let mut reader = Reader::new(v, limits);
+        assert!(
+            reader.feed(&corrupt).is_err() || reader.finish(&mut None).is_err(),
+            "{index}"
+        );
+    }
+    let mut extra = wire.clone();
+    extra.push(0);
+    assert_eq!(Reader::new(v, limits).feed(&extra), Err(Fault::Transport));
+    let mut reader = Reader::new(v, limits);
+    let mut short = wire[..19].to_vec();
+    short.extend(&wire[63..]);
+    assert!(reader.feed(&short).unwrap());
+    assert!(reader.finish(&mut None).is_err());
 }

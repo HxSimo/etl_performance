@@ -77,11 +77,14 @@ fn prepare(root: &Path, docker: bool) -> Value {
         let writer = action
             .starts_with("writer-")
             .then(|| scope.spawn(|| hold_stdout(root, &action, &cancel)));
-        if action == "cancel" {
+        if action == "cancel" || action == "copy-cancel" {
             scope.spawn(|| {
                 let deadline = Instant::now() + Duration::from_secs(10);
                 while Instant::now() < deadline {
-                    if fs::metadata(root.join("bin/commands")).unwrap().len() > 0 {
+                    if (action == "copy-cancel" && root.join("bin/copy-started").exists())
+                        || (action == "cancel"
+                            && fs::metadata(root.join("bin/commands")).unwrap().len() > 0)
+                    {
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(5));
@@ -89,7 +92,12 @@ fn prepare(root: &Path, docker: bool) -> Value {
                 cancel.store(true, Ordering::Release);
             });
         }
-        let doc = p.prepare(&cancel).unwrap();
+        let doc = if action.starts_with("copy-") {
+            p.certify(&cancel)
+        } else {
+            p.prepare(&cancel)
+        }
+        .unwrap();
         if let Some(writer) = writer {
             drop(writer.join().unwrap());
         }
@@ -224,4 +232,98 @@ fn simulated_compose_backpressure() {
     assert_eq!(report["passed"], false);
     fs::write(root.join("case"), "ok").unwrap();
     assert_eq!(docker_recover(root, report)["cleanup"], "released");
+}
+
+#[test]
+#[ignore = "uses a disposable foreground test process, Unix socket and loopback listener"]
+fn simulated_certification_requires_completion_exit_and_release() {
+    let dir = scope::lab();
+    let root = dir.path();
+    let bin = root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    fake_tools(&bin);
+    fs::write(bin.join("case"), "ok").unwrap();
+    fs::write(bin.join("catalog"), include_str!("catalog.json")).unwrap();
+    fs::write(bin.join("system"), "333").unwrap();
+    fs::write(
+        bin.join("server"),
+        server(333, "", "", 0, "127.0.0.1").to_string(),
+    )
+    .unwrap();
+    for (action, error) in [
+        ("copy-ok", None),
+        ("copy-edit", Some("fixture")),
+        ("copy-timeout", Some("deadline")),
+        ("copy-cancel", Some("cancelled")),
+        ("copy-error", Some("fixture")),
+        ("copy-late-error", Some("fixture")),
+        ("copy-short", Some("transport")),
+        ("copy-extra", Some("transport")),
+        ("copy-exit", Some("transport")),
+        ("copy-cleanup", None),
+    ] {
+        plan(
+            root,
+            if action == "copy-timeout" {
+                "setup_timeout_s=3\nwidths=[8]"
+            } else {
+                "widths=[8]"
+            },
+        );
+        fs::write(bin.join("scenario"), action).unwrap();
+        fs::write(bin.join("calls"), "").unwrap();
+        fs::write(bin.join("commands"), "").unwrap();
+        if action == "copy-cancel" && bin.join("copy-started").exists() {
+            fs::remove_file(bin.join("copy-started")).unwrap();
+        }
+        // A recovery command must observe an exited owner. Run the fixture
+        // CLI as that owner, except where we need the in-process cancel flag.
+        let doc = if action == "copy-cancel" {
+            prepare(root, false)
+        } else {
+            let out = Command::new(env!("CARGO_BIN_EXE_etl-performance"))
+                .current_dir(root)
+                .args(["fixture", "plan.toml", "--pg-bindir", "bin", "--json"])
+                .output()
+                .unwrap();
+            assert!(out.stderr.is_empty());
+            assert_eq!(out.status.success(), action == "copy-ok");
+            serde_json::from_slice(&out.stdout).unwrap()
+        };
+
+        let cluster = &doc["cluster"];
+        assert_eq!(cluster["error"].as_str(), error, "{action}: {cluster}");
+        assert_eq!(doc["passed"], action == "copy-ok");
+        assert_eq!(doc["data_validated"], error.is_none());
+        assert_eq!(doc["validation"].is_object(), error.is_none());
+        if matches!(action, "copy-error" | "copy-late-error") {
+            assert_eq!(cluster["sqlstate"], "22003");
+        }
+        let sql = fs::read_to_string(bin.join("commands")).unwrap();
+        assert_eq!(sql.matches("COPY (").count(), 1);
+        if action == "copy-edit" {
+            assert_eq!(doc["difference"]["position"], 37);
+            assert_eq!(doc["difference"]["column"], "payload");
+            assert_eq!(doc["difference"]["element"], 2);
+        }
+        if action == "copy-cleanup" {
+            assert_eq!(cluster["cleanup"]["failed"]["first"], "slots");
+            assert_eq!(
+                doc["validation"]["proof"]["observed_sha256"],
+                "51da7e07a1931b14695f4bdf4afd02bc33a13f3b71da8197fd3da9cfeb6f8c2e"
+            );
+            let recovered = cycle(
+                root,
+                &[
+                    "--pg-bindir",
+                    "bin",
+                    "--recover",
+                    cluster["run_id"].as_str().unwrap(),
+                ],
+            );
+            assert_eq!(recovered["cleanup"], "released", "{recovered}");
+        } else {
+            assert_eq!(cluster["cleanup"], "released");
+        }
+    }
 }

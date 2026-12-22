@@ -1,4 +1,4 @@
-# Source recipes, parameter matrices and PostgreSQL preparation
+# Source recipes, parameter matrices and PostgreSQL certification
 
 Phase 1D.1 of [Task 5](audit/12-phase-1-backlog.md) resolves source inputs offline. Inspection validates every selected combination and computes counts without generating rows. It needs no server, container, checkout, extension, network or output directory. All work described here is outside timed intervals.
 
@@ -260,17 +260,17 @@ The [lease](../src/cluster.rs) owns a fresh PostgreSQL 18.7 server. Its newly in
 | Handoff | Begin read-only, lock the qualified table in access-share mode, then validate the [catalog record](../src/cluster/fixture/catalog.sql) against the original database and both observed OIDs. Check zero slots, a unique ordinary logged table, ordered built-in attributes, typmods, element OIDs, nullability and a single valid primary key. Check direct publication membership, no schema, filter or column restrictions, and the complete effective relation and column list. |
 | Completion | End the read-only transaction and wait for `finished`, clean client EOF and exit, independent slot inspection, resource release and supervisor finalization. Retain the failed stage, bounded SQLSTATE when available, primary failure, cleanup failures and finalization error separately. |
 
-The insertion point for 1D.3 is the private `Program::prepare_with` callback. It receives `Live` and the selected variant while the lock and authenticated session are still held inside `with_cluster`. Read `public.fixture` once there, projecting the ordered columns and ordering by the quoted sort key. A replacement under the same name fails the OID check. Equal OID numbers in two clusters confer no authority. The report contains observations after release and cannot reopen or attach to a source.
+The private `Program::certify_with` callback receives the live source and provisional validation while the lock and authenticated session are still held inside `with_cluster`. The table has been read once in declared column order, ordered by the quoted sort key. A replacement under the same name fails the OID check. Equal OID numbers in two clusters confer no authority. The report contains observations after release and cannot reopen or attach to a source.
 
 The final acknowledgement, stdout EOF and successful client exit are separate requirements. A pipe with an open writer can return `WouldBlock` after the client exits. Supervision retries under the setup deadline until a nonempty read buffer returns zero bytes and the direct child has exited, in either order. Any trailing byte fails the session. The supervisor retains the PID until process group cleanup and exit status collection. The relay is required throughout command exchange and may close normally after the last reply.
 
-The [duplex driver](../src/cluster/route.rs) advances nonblocking short writes, stdout, stderr, both relay directions, cancellation, disk and the monotonic setup deadline together. Each expected control record ends in one LF. JSON aggregates use compact JSONB to avoid embedded physical newlines. The session shares a 256 KiB stdout quota including F9. Stderr is bounded at 16 KiB with only an optional five-character SQLSTATE retained. Compose allows 512 KiB per direction including startup, with at most 8 KiB pending per direction. The future ordered read needs a separate streaming decoder and data budget. The control path cannot buffer a dataset.
+The [duplex driver](../src/cluster/route.rs) advances nonblocking short writes, stdout, stderr, both relay directions, cancellation, disk and the monotonic setup deadline together. Each expected control record ends in one LF. JSON aggregates use compact JSONB to avoid embedded physical newlines. Control records share a 256 KiB stdout quota including F9. Stderr is bounded at 16 KiB with only an optional five-character SQLSTATE retained. Compose allows 512 KiB of control traffic per direction including startup, with at most 8 KiB pending per direction. The ordered read has a separate response budget below.
 
 ### Physical observations and proof limits
 
 After analyze, `catalog.storage` reports byte sizes. `heap_main_bytes` is `pg_relation_size(oid,'main')` and `heap_main_blocks` divides that value by the observed `block_size`. `index_bytes` uses `pg_indexes_size` for all forks of the table's indexes. `toast` is null when no TOAST relation exists. Otherwise it reports its own main heap and index bytes using the same definitions, including zero for an empty heap. `total_bytes` measures `pg_total_relation_size` independently, including auxiliary forks, indexes and TOAST. Never add those components to the total. `relpages` and `reltuples` are planner estimates.
 
-The status remains `uncertified`. Schema checks cannot establish exact counts, key coverage, content, length or NULL distributions. Those checks and the observed logical digest belong to 1D.3. Paths, backend details, OIDs, processes, storage and timing remain outside logical identity.
+The preparation-only API remains `uncertified`. Schema checks alone cannot establish exact counts, key coverage, content, length or NULL distributions. Paths, backend details, OIDs, processes, storage and timing remain outside logical identity.
 
 ### Redacted preparation examples
 
@@ -283,29 +283,73 @@ These excerpts use N = 1,000 from the smoke plan, resolution v1 and generator v2
 | ecommerce_orders@1, id (UUID), 42 | `bfde9c77d99d5006325209b7d744f12519060c4308615a9869b547ababedf60d` | `d5ea315f9759f562d070b6c15152e16fa87f5162dfa0d35ebfadb3d6f8e6b35c` | `64652345ec6c0ee2efac4e9dbae6403766770572ba200ebb7a285a8ad300e027` | 145 / 1474560 |
 | support_tickets@1, ticket_no, 73 | `8cf35a1ac2ee913a479f3b74d907c921d687898dfb9d75ee6f3f812c8dab0f31` | `8e1a7d058bb9dfb8649b0058fb449f2cd46454dc017f1c5ad3abee1f5d428e1a` | `1c2e6cb034bd1f75b19082763463bd41d075791c7a86e9c3995d27acd5b41ebb` | 49 / 483328 |
 
+## Streaming certification · 1D.3
+
+Use a fresh private parent for each qualification scope. Keep its reports and release evidence together. The following example assumes a verified native PG18.7 installation and the Lab binary built above. To use Compose, append `backend = "docker"` and `image_digest = "sha256:…"` with the full already-local postgres repository digest to the private plan and omit `--pg-bindir`. Follow the [lifecycle and recovery procedure](audit/10-proposed-architecture.md#lifecycle-ownership-and-errors) on any failure.
+
+```sh
+umask 077
+scope=$(mktemp -d)
+cp plans/smoke.toml "$scope/plan.toml"
+"$lab" workload inspect matrices/bytea-smoke.toml --plan "$scope/plan.toml" --json
+# Choose the 0.1 coordinate at N=1000 from that inspection.
+VARIANT_ID=123ef6dbd4c2a1a82c07db4783520cc9ca2a08ea4e5bf24f3f4dd01c4e66d4cf
+"$lab" fixture "$scope/plan.toml" --pg-bindir "$LAB_PG_BINDIR" \
+  --matrix matrices/bytea-smoke.toml --variant "$VARIANT_ID" --json > "$scope/bytea.json"
+"$lab" fixture "$scope/plan.toml" --pg-bindir "$LAB_PG_BINDIR" \
+  --workload workloads/application/ecommerce_orders.toml --json > "$scope/orders.json"
+"$lab" fixture "$scope/plan.toml" --pg-bindir "$LAB_PG_BINDIR" --width 128 --json > "$scope/list.json"
+```
+
+With no explicit file or width, smoke selects width 8. An explicit file replaces implicit plan widths. Choose only one of `--width`, `--workload` and `--matrix`. Always give `--matrix` a full ID. A multi-member selection also requires one. Changing effective N requires reinspection. Each invocation resolves all selected inputs, compiles all candidates and materializes just one variant. SQL hashes cover the load only. The CLI writes one report and exits 0 only for global success. Input errors exit 2, I/O errors 1 and failed attempts 3.
+
+To try an unindexed table after compilation, copy the TOML strings in [the runtime example](../tests/workloads/tickets.rs) to `new.toml` and `tickets-grid.toml` in the same private directory. Omit the Rust delimiters. Inspect the first file with the same plan, then pass its path to `--workload`. Inspect the grid and use `--matrix` with the ID at 128 bytes and body NULL probability 0.6. Reverse the value lists and inspect again. The ordinal changes and the ID still selects the same input. Move the attachment before the key, rename it and inspect the standalone file again. The schema and variant identity change. No catalog entry or recompilation is needed.
+
+### Reader, budget and evidence
+
+`Program::certify` checks the selected identity, resolution and generator versions, effective definition and exact compiled script before acquisition. After the load it checks the binding again and validates the database, table, column order, primary key, typmods and publication OIDs against the locked catalog in a read-only repeatable-read transaction. The authenticated psql session receives a single `COPY (SELECT … FROM public.fixture ORDER BY … ASC) TO STDOUT (FORMAT binary)`. The reader checks the signature, zero flags and extension length, column count, signed lengths, trailer and a following `copy_complete` SQL reply. A separate commit acknowledgement, no trailing output, EOF and successful supervised client exit are necessary. A helper timeout, cancellation or late SQL error discards provisional validation. A content mismatch records the first one-based row, column, category and optional zero-based array offset under the selected source. It does not create an ownership conflict.
+
+The maximum COPY payload is `21 + N × (2 + Σ(4 + field_max))` bytes. The fixed 21 covers the 19-byte header and two-byte trailer. [Field limits](../src/cluster/fixture/binary.rs) use fixed widths, up to 20 bytes for NUMERIC, maximum generated byte lengths, up to `depth + 6` extra bytes for JSONB version and spacing, or `20 + max_length × (8 or 15)` for INT4 or TEXT arrays. Array elements use a four-byte length and at most four numeric bytes or eleven UTF-8 bytes for the generated label. The data response allowance adds five bytes per CopyData message for N rows plus header and trailer and 4 KiB for control messages and the fixed acknowledgement. The client handles fragmented and coalesced reads in 8 KiB chunks. It retains one field buffer, one decoded row, one expected row, two reusable cell encodings, bounded JSON workspace, per-column counters and two incremental hash states. Memory is independent of N. The relay has separate control and data counters. No payload file or row log is produced.
+
+The [logical comparison](../src/workloads/logical.rs) receives typed observations in arrival order. Only the next expected position goes to the Rust oracle. It checks strict BIGINT or UUID order, exact key position and every typed value including the deterministic NULL mask. The report records first and last keys and, for BIGINT, a decimal string sum in signed 128-bit arithmetic. Column statistics are positional. Logical bytes count present payloads, including the NUMERIC scale and coefficient, canonical JSONB and present list elements, excluding framing. Min/max and size classes cover present cells. `canonical_bytes` includes framing, `copy_bytes` measures the binary COPY payload excluding protocol envelopes, and `catalog.storage` gives independent physical observations.
+
+The source description proves resolution and compilation. `materialized` requires the checked catalog. `data_validated` and `certification` describe the completed read. Check `passed` separately. Cleanup or unlock failure prevents global success even with a valid proof. Keep `cluster.run_id`, provenance, local observations and failures with the report. Compare stable proofs by full variant ID, including input and recipe hashes, the ordered-schema hash (domain `ordered-schema`, array of name, type, nullable and primary-key tuples), encoding version and load SQL hash. Never infer identity from a digest alone.
+
+### Typed encoding v1
+
+SHA-256 covers concatenated rows in increasing key order with no stream header, delimiters or metadata. Each row starts with a big-endian u16 column count including the key. Each cell has a u8 type tag and u8 presence (0 for SQL NULL, 1 for present). NULL ends there. Integers are big-endian, signed integers use two's complement. The independent [golden vectors](../src/workloads/logical/tests.rs) pin the following contract separately from generator v2 and TOML v1.
+
+| Hex tag | Present payload |
+|---|---|
+| 01, 02, 06 | INT4 i32, BIGINT i64, INT2 i16 |
+| 03, 0a, 0e, 0f | TEXT, BYTEA, JSON, JSONB with u32 byte length then bytes |
+| 04, 0d | TIMESTAMPTZ Unix microseconds, TIMESTAMP civil microseconds from 1970, both i64 |
+| 05, 10 | INT4[] or TEXT[] with u32 count then one presence byte per element and each present payload without a tag |
+| 07, 08 | Finite IEEE 754 REAL and DOUBLE PRECISION bits, including the zero sign |
+| 09 | NUMERIC u16 scale then exact signed i128 coefficient |
+| 0b, 0c | UUID in 16-byte order, DATE i32 civil days from 1970 |
+
+The decoder checks array element OIDs and a single dimension with lower bound 1. PostgreSQL's zero-dimensional empty list is present with count zero. It checks NUMERIC base-10000 digits and scale before conversion and adds exactly 10,957 days or 946,684,800,000,000 microseconds to PostgreSQL epoch values. TEXT and JSON retain UTF-8 bytes. JSONB uses compact JSON with decoded keys sorted recursively by UTF-8 bytes, ordered arrays, serde_json string escaping, and exact decimal numbers expanded without exponent, insignificant zeros or negative zero. SQL NULL, JSON null and the string "null" differ. The supported JSONB domain rejects duplicate keys, NUL, depth above 20, more than 128 values, number tokens over 128 bytes and absolute exponents above 128. This covers the complete nested generator domain.
+
 ### Qualification coverage
 
-Run these opt-in tests individually with the [local prerequisites and recovery procedure](audit/10-proposed-architecture.md#lifecycle-ownership-and-errors). Each real test retains a private evidence parent. Only the test callback counts rows and compares positions 1, 2, 3, 7, 12, 38, 1,000 and N against the independent Rust oracle. It removes duplicates and out-of-range positions. Both backends also check the four independent rejection vectors above. Only the temporary `edges` recipe adds position 22 and only `floats` adds 423. The check compares exact NUMERIC coefficients and the bytes from `float8send`. The normal protocol performs no full data scan.
-
-The smoke checks prepare 18 native and 10 Compose sources at 1,000 rows. The separate exploratory checks each select only the first ID in the preview table by its full hash (10,000 rows, 64 bytes, zero NULL probability). They verify the exact count, samples, publication and release. The source remains `uncertified` until the ordered verification planned for 1D.3.
+Run each named opt-in check separately. Set `LAB_PG_BINDIR` or `LAB_PG_DIGEST` as appropriate. The tests retain private evidence and print the root. The smoke checks write the schedule before acquisition and one report per ID and repetition. Compare `validation.proof` and `source.load_sql_sha256` for each shared ID across both roots. Inspect every scheduled entry, including failures and missing reports, before accepting a suite.
 
 ```sh
 export CARGO_NET_OFFLINE=true
-cargo test --locked --test workloads fixture::
-cargo test --locked --lib cluster::fixture::tests::
-cargo test --locked --test cluster fixture::simulated_native_stage_failures -- --ignored --exact
-cargo test --locked --test cluster fixture::simulated_compose_backpressure -- --ignored --exact
-cargo test --locked --lib cluster::fixture::qualification::real_native -- --ignored --exact --nocapture
-cargo test --locked --lib cluster::fixture::qualification::real_compose -- --ignored --exact --nocapture
-cargo test --locked --lib cluster::fixture::qualification::real_native_exploratory -- --ignored --exact --nocapture
-cargo test --locked --lib cluster::fixture::qualification::real_compose_exploratory -- --ignored --exact --nocapture
+cargo test --locked --all-targets --all-features -- --list
+cargo test --locked --test cluster fixture::simulated_certification_requires_completion_exit_and_release -- --ignored --exact
+cargo test --release --locked --lib cluster::fixture::qualification::real_native -- --ignored --exact --nocapture
+cargo test --release --locked --lib cluster::fixture::qualification::real_compose -- --ignored --exact --nocapture
+cargo test --release --locked --lib cluster::fixture::qualification::real_native_capacity -- --ignored --exact --nocapture
+cargo test --release --locked --lib cluster::fixture::qualification::real_compose_capacity -- --ignored --exact --nocapture
 ```
 
-| Family | Native and Compose | Additional native cases |
+| Scope | Native and Compose | Additional native coverage |
 |---|---|---|
-| Reference | Narrow and 32-column payload, BIGINT and INT4 | Key only |
-| Component | Both BYTEA masks, the exploratory BYTEA case, decimals, floats and temporary edge cases. Includes the four v2 vectors, empty and missing lists, nullable elements, extreme instants and literal escaping. | Full integer domains, temporal sequences including DATE, nonempty arrays, documents and fixed-length text distributions. |
-| Application | Orders and runtime tickets, UUID keys and references, TIMESTAMPTZ, TEXT, NUMERIC, JSONB, BIGINT and BYTEA, including weighted choices | SaaS hotspot references |
-| Historical | INT4[] width 8 | All four legacy widths compile offline at both strict scales. The other widths and the separate TEXT[] historical recipe have no live qualification here. |
+| Smoke suite | Two rebuilds each of narrow, both fixed-size BYTEA masks, orders and INT4[] width 8 | — |
+| Historical supplements | Two rebuilds each of INT4[] widths 32 and 128 | — |
+| Runtime and type supplements | Tickets, reordered requests, one non-default tickets grid member, heavy, wide, decimals, floats and edge cases including escaping, empty lists, exact clocks and rejection vectors | Integers, temporal, arrays, documents, key only, SaaS hotspot and two fixed text distributions |
+| Capacity | Separate 100,000-row variable text and mixed orders checks with a 600-second setup budget | — |
 
-The native checks cover all generator primitives through samples. The oracle simulates the final two unsigned indices. Actual exhaustion of all 2³² attempts was not exercised in PostgreSQL. The full Cartesian product, reference-scale loads and an ordered certification pass are outside these tests.
+The smoke and supplemental tests currently schedule 30 native and 22 Compose cycles. The separate `real_native_exploratory` and `real_compose_exploratory` tests select only the 10,000-row, 64-byte, zero-NULL coordinate by full ID. The 48-member grid remains an offline projection. The tests do not execute ETL, contact a destination, exhaust all 2³² rejection attempts or establish historical performance.

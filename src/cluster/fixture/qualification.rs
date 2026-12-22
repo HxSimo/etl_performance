@@ -1,4 +1,4 @@
-//! Opt-in checks on disposable PG18 clusters. These bounded samples are not a digest.
+//! Opt-in checks on disposable PG18 clusters. Every run uses the production ordered reader.
 use super::*;
 use crate::{
     config::{Config, Overrides},
@@ -104,73 +104,15 @@ fn sample_positions_are_ordered_unique_and_in_range() {
     assert_eq!(sample_positions(1000, &[]), [1, 2, 3, 7, 12, 38, 1000]);
 }
 
-fn samples(live: Live<'_>, v: &Variant, vectors: &[Vector]) -> Result<Catalog> {
-    let columns = v.columns().iter().map(|c| {
-        let q = compiler::quote(&c.name);
-        match c.kind {
-            T::Real => format!("encode(float4send({q}),'hex')"),
-            T::Double => format!("encode(float8send({q}),'hex')"),
-            T::Numeric{scale,..} => format!("({q} * 1e{scale}::numeric)::bigint"),
-            T::Date => format!("{q} - date '1970-01-01'"),
-            T::Timestamp | T::Timestamptz => format!("(extract(epoch from {q}) * 1000000)::bigint"),
-            T::Uuid => format!("encode(uuid_send({q}),'hex')"),
-            T::Bytea => format!("encode({q},'hex')"),
-            T::Json => format!("{q}::text"),
-            T::Int4Array | T::TextArray => format!("CASE WHEN cardinality({q})>0 AND (array_ndims({q})<>1 OR array_lower({q},1)<>1) THEN NULL ELSE {q} END"),
-            _ => q,
-        }
-    }).collect::<Vec<_>>().join(",");
-    let positions = sample_positions(v.rows(), vectors);
-    let filter = positions
-        .iter()
-        .map(u32::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
-    let query = format!(
-        "SELECT json_build_array((SELECT count(*) FROM public.fixture),
-        (SELECT jsonb_agg(jsonb_build_array({columns}) ORDER BY pos)
-        FROM (SELECT *, row_number() OVER (ORDER BY {}) AS pos FROM public.fixture) s
-        WHERE pos IN ({filter})));\n",
-        compiler::quote(v.sort_key())
-    );
-    let response = live.session.exchange(Command(&query))?;
-    let actual: Value = serde_json::from_slice(&response).map_err(|_| Fault::Fixture)?;
-    let mut rows = Vec::new();
-    for &i in &positions {
-        let row = v.row(i).map_err(|_| Fault::Fixture)?;
-        rows.push(row.into_iter().map(expected).collect::<Vec<_>>());
-    }
-    for vector in vectors {
-        let i = positions
-            .binary_search(&vector.position)
-            .map_err(|_| Fault::Fixture)?;
-        let rust = &rows[i][vector.column];
-        let pg = &actual[1][i][vector.column];
-        eprintln!(
-            "{}[{}] expected={} rust={rust} postgres={pg}",
-            v.columns()[vector.column].name,
-            vector.position,
-            vector.value
-        );
-        if rust != &vector.value || pg != &vector.value {
-            return Err(Fault::Fixture);
+// Keep the independent 1D.2 vectors. The ordered comparison checks every
+// corresponding database cell in the same pass, without a second SQL reader.
+fn witnesses(v: &Variant, vectors: &[Vector]) {
+    for i in sample_positions(v.rows(), vectors) {
+        let row = v.row(i).unwrap();
+        for vector in vectors.iter().filter(|x| x.position == i) {
+            assert_eq!(expected(row[vector.column].clone()), vector.value);
         }
     }
-    eprintln!("{} count={} positions={positions:?}", v.name(), actual[0]);
-    if actual != json!([v.rows(), rows]) {
-        for (i, row) in rows.iter().enumerate() {
-            if actual[1][i] != json!(row) {
-                eprintln!("{} sample {} mismatch", v.id(), positions[i]);
-                for (j, cell) in row.iter().enumerate() {
-                    if *cell != actual[1][i][j] {
-                        eprintln!("column {}", v.columns()[j].name);
-                    }
-                }
-            }
-        }
-        return Err(Fault::Fixture);
-    }
-    live.finish()
 }
 
 #[test]
@@ -216,9 +158,25 @@ fn qualify(docker: bool) {
     fs::write(&edge, EDGES).unwrap();
     let ticket = root.join("new.toml");
     fs::write(&ticket, tickets::TICKETS).unwrap();
+    let reordered = root.join("reordered.toml");
+    let parts: Vec<_> = tickets::TICKETS.split("[[dataset.columns]]").collect();
+    fs::write(
+        &reordered,
+        [parts[0], parts[3], parts[1], parts[2]]
+            .join("[[dataset.columns]]")
+            .replace("attachment", "proof")
+            .replace("body", "message")
+            .replace("support_tickets", "requests"),
+    )
+    .unwrap();
+    let matrix = root.join("tickets-grid.toml");
+    fs::write(&matrix, tickets::MATRIX).unwrap();
     let mut paths = vec![
         PathBuf::from("suites/smoke.toml"),
         ticket,
+        reordered,
+        matrix,
+        "workloads/reference/heavy.toml".into(),
         "workloads/reference/wide.toml".into(),
         "workloads/component/decimals.toml".into(),
         "workloads/component/floats.toml".into(),
@@ -234,39 +192,101 @@ fn qualify(docker: bool) {
             "matrices/text-fixed.toml".into(),
         ]);
     }
-    let selections: Vec<_> = paths
+    let mut selections: Vec<_> = paths
         .iter()
         .map(|p| Selection::resolve(Source::File(p), Some(input.plan())).unwrap())
         .collect();
+    // The smoke suite already contains the scalar and width 8.
+    let suite_size = selections[0].variants().len();
+    for width in [32, 128] {
+        selections.push(
+            Selection::resolve(Source::Width(width.try_into().unwrap()), Some(input.plan()))
+                .unwrap(),
+        );
+    }
     let checked: Vec<_> = selections
         .iter()
         .map(|s| Preparation::compile(&input, s).unwrap())
         .collect();
+    let mut planned = vec![];
+    for (index, prep) in checked.iter().enumerate() {
+        for v in prep.selection.variants() {
+            if paths
+                .get(index)
+                .is_some_and(|p| p.ends_with("tickets-grid.toml"))
+            {
+                assert_eq!(prep.selection.variants().len(), 4);
+                if !non_default(v) {
+                    continue;
+                }
+            }
+            let repetitions = if index == 0 || index >= paths.len() {
+                2
+            } else {
+                1
+            };
+            for repetition in 1..=repetitions {
+                planned.push((prep.program(Some(v.id())).unwrap(), repetition));
+            }
+        }
+    }
+    let schedule: Vec<_> = planned
+        .iter()
+        .map(|(p, r)| {
+            json!({
+                "name":p.selected.name(), "variant_id":p.selected.id(), "repetition":r,
+                "rows": p.selected.rows(), "coordinates":p.selected.coordinates(),
+            })
+        })
+        .collect();
+    eprintln!(
+        "{} suite variants, {} cycles including supplements: {schedule:?}",
+        suite_size,
+        planned.len()
+    );
+    fs::write(
+        root.join("schedule.json"),
+        serde_json::to_vec_pretty(&schedule).unwrap(),
+    )
+    .unwrap();
     let mut exercised = BTreeSet::new();
     let mut runs = BTreeSet::new();
     let mut servers = BTreeSet::new();
-    for prep in checked {
-        for v in prep.selection.variants() {
-            let program = prep.program(Some(v.id())).unwrap();
-            let cases = vectors(v);
-            let doc = qualify_one(&root, &program, &cases);
-            for case in cases {
-                exercised.insert((v.columns()[case.column].name.as_str(), case.position));
-            }
-            assert_eq!(doc["source"]["scale"], "smoke");
-            let cluster = &doc["cluster"];
-            assert!(runs.insert(cluster["run_id"].as_str().unwrap().to_string()));
-            assert!(
-                servers.insert(
-                    cluster["server"]["system_identifier"]
-                        .as_str()
-                        .unwrap()
-                        .to_string()
-                )
-            );
+    let mut stable = std::collections::BTreeMap::new();
+    for (program, repetition) in planned {
+        let v = program.selected;
+        let cases = vectors(v);
+        let doc = qualify_one(&root, &program, &cases, repetition);
+        for case in cases {
+            exercised.insert((v.columns()[case.column].name.as_str(), case.position));
         }
+        let proof = json!([doc["validation"]["proof"], doc["source"]["load_sql_sha256"]]);
+        if let Some(first) = stable.insert(v.id(), proof.clone()) {
+            assert_eq!(first, proof);
+        } else {
+            assert_eq!(repetition, 1);
+        }
+        assert_eq!(doc["source"]["scale"], "smoke");
+        let cluster = &doc["cluster"];
+        assert!(runs.insert(cluster["run_id"].as_str().unwrap().to_string()));
+        assert!(
+            servers.insert(
+                cluster["server"]["system_identifier"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            )
+        );
     }
-    assert_eq!(runs.len(), if docker { 10 } else { 18 });
+    assert_eq!(runs.len(), schedule.len());
+    assert_eq!(runs.len() - stable.len(), suite_size + 2);
+    assert_eq!(
+        schedule
+            .iter()
+            .filter(|row| row["name"] == "support_tickets")
+            .count(),
+        2
+    );
     assert_eq!(
         exercised,
         BTreeSet::from([
@@ -278,27 +298,60 @@ fn qualify(docker: bool) {
     );
 }
 
-fn qualify_one(root: &Path, program: &Program<'_>, cases: &[Vector]) -> Value {
+fn qualify_one(root: &Path, program: &Program<'_>, cases: &[Vector], repetition: u32) -> Value {
     let v = program.description.variant;
     eprintln!("Preparing {} {}", v.name(), v.id());
-    let report = program
-        .prepare_with(&AtomicBool::new(false), |live, variant| {
-            samples(live, variant, cases)
-        })
-        .unwrap();
-    let doc = serde_json::to_value(&report).unwrap();
+    witnesses(v, cases);
+    let report = program.certify(&AtomicBool::new(false)).unwrap();
+    let mut doc = serde_json::to_value(&report).unwrap();
+    doc["repetition"] = json!(repetition);
     let cluster = &doc["cluster"];
     eprintln!(
         "{} {:?} {:?} {:?}",
         cluster["run_id"], report.stage, cluster["error"], cluster["cleanup"]
     );
     fs::write(
-        root.join(format!("{}.json", v.id())),
+        root.join(format!("{}-{repetition}.json", v.id())),
         serde_json::to_vec_pretty(&doc).unwrap(),
     )
     .unwrap();
     assert!(report.cluster.passed, "{cluster}");
-    assert_eq!(doc["certification"], "uncertified");
+    assert_eq!(doc["certification"], "certified");
+    assert!(report.passed() && report.data_validated && report.client_completed);
+    assert!(report.validation.as_ref().unwrap().proof.matches(v));
+    assert_eq!(cluster["benchmark_sample"], false);
+    assert_eq!(cluster["server"]["database"]["fixture_absent"], true);
+    assert_eq!(
+        cluster["server"]["settings"]["server_version_num"],
+        "180007"
+    );
+    assert_eq!(cluster["server"]["slots"], 0);
+    assert!(cluster["server"]["proof"]["pid"].as_u64().unwrap() > 0);
+    let released = cluster["released"].as_array().unwrap();
+    for resource in ["child", "slots", "cluster", "directory"] {
+        assert!(released.contains(&json!(resource)));
+    }
+    let port = cluster["loopback_port"].as_u64().unwrap();
+    let endpoint = format!("0100007F:{port:04X}");
+    assert!(
+        !fs::read_to_string("/proc/net/tcp")
+            .unwrap()
+            .lines()
+            .any(|line| {
+                let fields: Vec<_> = line.split_whitespace().collect();
+                fields.get(1) == Some(&endpoint.as_str()) && fields.get(3) == Some(&"0A")
+            })
+    );
+    if let Some(pid) = cluster["native"]["postmaster"]["pid"].as_u64() {
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
+    } else {
+        for resource in ["container", "network", "volume"] {
+            assert!(released.contains(&json!(resource)));
+        }
+    }
+    if matches!(v.name(), "heavy" | "ecommerce_orders") || v.origin().width == Some(128) {
+        assert!(doc["validation"]["copy_bytes"].as_u64().unwrap() > 512 * 1024);
+    }
     assert_eq!(doc["source"]["variant"]["variant_id"], v.id());
     assert_eq!(
         doc["source"]["variant"]["input_sha256"],
@@ -360,11 +413,46 @@ fn exploratory(docker: bool) {
         (v.id(), v.rows(), v.rows_source()),
         (ID, 10_000, "matrix.rows")
     );
-    let doc = qualify_one(&root, &program, &[]);
+    let doc = qualify_one(&root, &program, &[], 1);
     assert_eq!(doc["source"]["scale"], "exploratory");
     assert_eq!(doc["source"]["plan_rows"], 1_000_000);
     assert_eq!(doc["source"]["variant"]["rows"], 10_000);
     assert_eq!(doc["source"]["candidates"], 48);
+}
+
+#[test]
+#[ignore = "requires LAB_PG_BINDIR and a trusted local PostgreSQL 18.7 installation"]
+fn real_native_capacity() {
+    capacity(false);
+}
+
+#[test]
+#[ignore = "requires LAB_PG_DIGEST and the local Docker daemon"]
+fn real_compose_capacity() {
+    capacity(true);
+}
+
+fn capacity(docker: bool) {
+    let (root, input) = lab(
+        docker,
+        concat!(
+            "schema_version=1\netl_path='missing'\nrevision='HEAD'\n",
+            "output_root='unused'\nrows=100000\nsetup_timeout_s=600\n"
+        ),
+    );
+    for file in [
+        "workloads/component/text.toml",
+        "workloads/application/ecommerce_orders.toml",
+    ] {
+        let s = Selection::resolve(Source::File(Path::new(file)), Some(input.plan())).unwrap();
+        let program = Preparation::compile(&input, &s)
+            .unwrap()
+            .program(None)
+            .unwrap();
+        let doc = qualify_one(&root, &program, &[], 1);
+        assert_eq!(doc["validation"]["proof"]["rows"], 100_000);
+        assert!(doc["validation"]["copy_bytes"].as_u64().unwrap() > 512 * 1024);
+    }
 }
 
 pub(super) const EDGES: &str = r#"format_version=1
@@ -490,3 +578,9 @@ generator="variable_text"
 size_bytes=83
 content="cyclic"
 "#;
+
+fn non_default(v: &crate::workloads::Variant) -> bool {
+    use crate::workloads::Parameter;
+    v.coordinates()["columns.attachment.size_bytes"] == Parameter::Integer(128)
+        && v.coordinates()["columns.body.null_ratio"] == Parameter::Ratio(600_000)
+}

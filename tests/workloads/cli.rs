@@ -362,3 +362,91 @@ fn cli_rows_preserve_explicit_exploration_and_plan_provenance() {
         invoke(root(), &["plan", "plans/preview.toml", "--rows", n], 2);
     }
 }
+
+#[test]
+fn runtime_matrix_is_selected_by_id_after_reordering_both_axes() {
+    let dir = tempdir().unwrap();
+    let path = dir.path();
+    write(path, "new.toml", TICKETS);
+    let matrix = write(path, "m.toml", tickets::MATRIX);
+    let first = invoke(path, &["workload", "inspect", "m.toml"], 0);
+    let variants = first["variants"].as_array().unwrap();
+    assert_eq!(variants.len(), 4);
+    let chosen = variants
+        .iter()
+        .find(|v| {
+            v["coordinates"]["columns.attachment.size_bytes"] == 128
+                && v["coordinates"]["columns.body.null_ratio"] == 0.6
+        })
+        .unwrap();
+    let id = chosen["variant_id"].as_str().unwrap();
+    fs::write(
+        &matrix,
+        tickets::MATRIX
+            .replace("[64, 128]", "[128, 64]")
+            .replace("[0.1, 0.6]", "[0.6, 0.1]"),
+    )
+    .unwrap();
+    let second = invoke(
+        path,
+        &["workload", "inspect", "m.toml", "--variant-id", id],
+        0,
+    );
+    let s = load(&matrix);
+    assert_eq!(second["selected_variant_id"], id);
+    assert_ne!(
+        s.single(Some(id)).unwrap().ordinal() as u64,
+        chosen["ordinal"].as_u64().unwrap()
+    );
+    assert!(s.single(Some("4")).is_err());
+    for v in s.variants() {
+        let a = variants.iter().find(|a| a["variant_id"] == v.id()).unwrap();
+        assert_eq!(a["columns"], json!(v.columns()));
+        assert_eq!(a["coordinates"], json!(v.coordinates()));
+    }
+}
+
+#[test]
+fn fixture_rejects_conflicts_and_stale_ids_before_acquisition() {
+    let t = tempdir().unwrap();
+    let dir = t.path();
+    write(
+        dir,
+        "plan.toml",
+        "schema_version=1\netl_path='missing'\nrevision='HEAD'\noutput_root='unused'\nrows=1000\nwidths=[8]\n",
+    );
+    write(dir, "new.toml", TICKETS);
+    write(dir, "m.toml", tickets::MATRIX);
+    let s = load(dir.join("m.toml"));
+    let plain = load(dir.join("new.toml"));
+    assert_eq!(s.variants()[0].id(), single(&plain).id());
+    let id = s
+        .variants()
+        .iter()
+        .find(|v| v.id() != single(&plain).id())
+        .unwrap()
+        .id();
+    for args in [
+        vec!["--matrix", "m.toml"],
+        vec!["--matrix", "m.toml", "--variant", "4"],
+        vec!["--matrix", "m.toml", "--variant", id, "--width", "8"],
+        vec!["--workload", "new.toml", "--width", "8"],
+        vec![
+            "--workload",
+            "new.toml",
+            "--matrix",
+            "m.toml",
+            "--variant",
+            id,
+        ],
+        vec!["--matrix", "new.toml", "--variant", id],
+        vec!["--matrix", "m.toml", "--variant", id, "--rows", "100000"],
+        vec!["--workload", "m.toml"],
+        vec!["--workload", "new.toml", "--variant", id],
+    ] {
+        let mut command = vec!["fixture", "plan.toml"];
+        command.extend(args);
+        invoke(dir, &command, 2);
+        assert!(!dir.join(".etl-pg").exists());
+    }
+}

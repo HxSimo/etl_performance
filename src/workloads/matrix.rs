@@ -212,9 +212,7 @@ impl Group {
             .zip(&columns)
             .any(|(a, b)| a.nullable != b.nullable);
         let sort_key = columns.iter().find(|c| c.primary_key).unwrap().name.clone();
-        let input = (GENERATOR_VERSION, &columns, rows, r.seed);
-        let input_sha256 = fingerprint("input", &input);
-        let variant_id = fingerprint("variant", &(&r.name, r.version, input));
+        let (input_sha256, variant_id) = identities(r, &columns, rows);
         Ok(Variant {
             ordinal,
             group,
@@ -230,6 +228,30 @@ impl Group {
             columns,
             origin: self.clone(),
         })
+    }
+}
+
+fn identities(r: &Recipe, columns: &[super::Column], rows: u32) -> (Digest256, Digest256) {
+    let input = (GENERATOR_VERSION, columns, rows, r.seed);
+    (
+        fingerprint("input", &input),
+        fingerprint("variant", &(&r.name, r.version, input)),
+    )
+}
+
+impl Variant {
+    pub(crate) fn verified_identity(&self) -> bool {
+        let r = &self.origin.base.recipe;
+        let (input, id) = identities(r, &self.columns, self.rows);
+        self.origin.generator_version == GENERATOR_VERSION
+            && self.origin.format_version == 1
+            && self.seed == r.seed
+            && self
+                .columns
+                .iter()
+                .any(|c| c.primary_key && c.name == self.sort_key)
+            && input == self.input_sha256
+            && id == self.variant_id
     }
 }
 

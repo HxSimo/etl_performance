@@ -374,6 +374,8 @@ if case=='changed-proof' or (case=='before-signal' and (root/'calls').read_text(
 scenario=root/'scenario'
 prepare=scenario.exists() and '-f' in sys.argv and (root/'calls').read_text().count('psql')==3
 if prepare and scenario.read_text()=='invalid': obj['slots']=1
+if scenario.exists() and scenario.read_text()=='copy-cleanup' and (root/'calls').read_text().count('psql')==4:
+    obj['slots']=1
 print(json.dumps(obj),flush=True)
 if prepare:
     import time
@@ -395,10 +397,33 @@ if prepare:
         if line.startswith("SELECT 'published:"): print('published:43',flush=True)
         if line.startswith("WHERE ns.nspname="):
             print(json.dumps(json.loads((root/'catalog').read_text())),flush=True)
+        if line.startswith('COPY ('):
+            import struct
+            assert 'ORDER BY "id" ASC' in line and 'TO STDOUT (FORMAT binary)' in line
+            out=sys.stdout.buffer
+            out.write(b'PGCOPY\n\xff\r\n'+bytes(9))
+            if action in ('copy-timeout','copy-cancel'):
+                (root/'copy-started').touch()
+                out.flush()
+                time.sleep(20)
+            for i in range(1,1001):
+                out.write(struct.pack('>hiqiiiiii',2,8,i,84,1,0,23,8,1))
+                for j in range(8):
+                    out.write(struct.pack('>ii',4,i+j+int(action=='copy-edit' and i==37 and j==2)))
+            if action=='copy-short': sys.exit(0)
+            out.write(b'\xff\xff')
+            out.flush()
+            if action=='copy-error':
+                print('psql:<stdin>:4: ERROR:  22003',file=sys.stderr)
+                sys.exit(3)
+        if line.startswith("SELECT 'copy_complete'"): print('copy_complete',flush=True)
         if line.startswith("SELECT 'finished'"):
             if action=='unfinished': sys.exit(0)
             print('finished',flush=True)
         if line.startswith('\\q'):
+            if action=='copy-extra': print('extra')
+            if action=='copy-late-error': print('psql:<stdin>:9: ERROR:  22003',file=sys.stderr)
+            if action.startswith('copy-') and action!='copy-exit': sys.exit(0)
             if action=='stderr-overflow':
                 sys.stderr.write('x'*(16*1024+1))
                 sys.exit(0)

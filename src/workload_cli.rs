@@ -187,3 +187,42 @@ pub fn execute(command: Command, json: bool) -> Result<u8, Issue> {
     }
     Ok(0)
 }
+
+pub fn fixture(
+    resolved: &Resolved,
+    workload: Option<PathBuf>,
+    matrix: Option<PathBuf>,
+    id: Option<String>,
+    json: bool,
+) -> Result<u8, Issue> {
+    use etl_performance::cluster::fixture::Preparation;
+    if matrix.is_some() && id.is_none() {
+        return invalid(
+            json,
+            "--matrix requires --variant with a full variant ID".into(),
+        );
+    }
+    let file = workload.as_deref().or(matrix.as_deref());
+    let source = file.map(Source::File).unwrap_or(Source::PlanWidths);
+    let selection = match Selection::resolve(source, Some(resolved.plan())) {
+        Ok(s) => s,
+        Err(e) => return invalid(json, e),
+    };
+    if matrix.is_some()
+        && (selection.suite().is_some() || selection.groups()[0].matrix_file.is_none())
+    {
+        return invalid(json, "--matrix requires a matrix document".into());
+    }
+    let program =
+        match Preparation::compile(resolved, &selection).and_then(|p| p.program(id.as_deref())) {
+            Ok(p) => p,
+            Err(e) => return invalid(json, e),
+        };
+    let cancel = super::cancellation("fixture")?;
+    let report = match program.certify(&cancel) {
+        Ok(report) => report,
+        Err(e) => return invalid(json, e),
+    };
+    write_output(json, &report, || report.summary()).map_err(output_error)?;
+    Ok(if report.passed() { 0 } else { 3 })
+}

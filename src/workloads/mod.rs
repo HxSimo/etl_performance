@@ -1,5 +1,6 @@
 //! Offline source selection. A selection is returned only after every variant passes.
 mod catalog;
+pub mod logical;
 mod matrix;
 mod oracle;
 mod preview;
