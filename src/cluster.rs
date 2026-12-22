@@ -606,6 +606,11 @@ pub(crate) fn with_cluster(
             .report
             .compose
             .clone_from(&lease.journal.state.compose);
+        // Release has finished all durable work, including any unresolved
+        // snapshot. An unlock failure must not replace the primary error.
+        if let Err(e) = lease.journal.close() {
+            lease.report.failed(Resource::Directory, e);
+        }
         Ok(())
     })();
     if let Err(e) = result {

@@ -210,6 +210,37 @@ fn native_plan(root: &Path, output: &str) {
 }
 
 #[test]
+fn consecutive_process_owners_exclude_contenders_without_allocating() {
+    let dir = lab();
+    let root = dir.path();
+    setup_helpers(
+        root,
+        "for i in $(seq 1 400); do test -f ../../../finish && break; sleep 0.02; done; exit 1",
+    );
+    for generation in 1..=2 {
+        let owner = launch(root); // Wait for this owner's initdb barrier.
+        let before = fs::read(root.join("active")).unwrap();
+        let refused = cycle(root, &["--pg-bindir", "bin"]);
+        let after = fs::read(root.join("active")).unwrap();
+        fs::write(root.join("finish"), "").unwrap();
+        let out = owner.wait_with_output().unwrap();
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["cluster"]["error"], "helper");
+        assert_eq!(report["cluster"]["cleanup"], "released");
+        assert_eq!(refused["error"], "active_owner");
+        assert!(refused["run_id"].is_null());
+        assert_eq!(before, after);
+        // One scope index plus exactly one run per successful acquisition.
+        assert_eq!(
+            fs::read_dir(root.join(".etl-pg")).unwrap().count(),
+            generation + 1
+        );
+        fs::remove_file(root.join("active")).unwrap();
+        fs::remove_file(root.join("finish")).unwrap();
+    }
+}
+
+#[test]
 fn overlapping_owners_discover_original_lock_even_after_mkdir() {
     for abandoned in [false, true] {
         let dir = lab();

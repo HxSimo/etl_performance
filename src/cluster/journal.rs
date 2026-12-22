@@ -297,6 +297,10 @@ fn read(root: &Path, scope: FileId, budget: Budget<'_>) -> Result<Audit> {
 }
 
 impl Journal {
+    pub fn close(self) -> Result<()> {
+        self.scope_lock.unlock()
+    }
+
     pub fn open(
         input: &Resolved,
         parent: &Path,

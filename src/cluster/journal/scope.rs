@@ -69,9 +69,53 @@ struct Witness {
     file: FileId,
 }
 
+// Linux flock follows the open file description. Closing our descriptor
+// alone can leave a concurrent child's pre-exec copy holding the lock.
+struct DirectoryLock {
+    file: File,
+    held: bool,
+}
+
+impl DirectoryLock {
+    fn acquire(file: File) -> Result<Self> {
+        file.try_lock().map_err(Self::failure)?;
+        let lock = Self { file, held: true };
+        #[cfg(test)]
+        lock_tests::capture(&lock.file);
+        Ok(lock)
+    }
+
+    fn failure(error: fs::TryLockError) -> Fault {
+        match error {
+            fs::TryLockError::WouldBlock => Fault::ActiveOwner,
+            fs::TryLockError::Error(e) => e.into(),
+        }
+    }
+
+    fn unlock(&mut self) -> Result<()> {
+        // Consume the authority even on error. Never retry a stale unlock.
+        if std::mem::take(&mut self.held) {
+            self.file.unlock()?;
+            #[cfg(test)]
+            if lock_tests::FAIL_UNLOCK.take() {
+                return Err(Fault::Io);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for DirectoryLock {
+    fn drop(&mut self) {
+        // Also covers validation failures before Scope exists and every
+        // early return during discovery. File still closes on unlock error.
+        let _ = self.unlock();
+    }
+}
+
 pub(super) struct Scope {
     base: PathBuf,
-    lock: File,
+    lock: DirectoryLock,
     id: FileId,
     pub(super) marker: FileId,
     pub(super) recovery: Option<Audit>,
@@ -145,9 +189,8 @@ impl Scope {
         } else {
             FileId::private(&base, true)?
         };
-        let lock = open_dir(&base)?;
-        lock.try_lock().map_err(|_| Fault::ActiveOwner)?;
-        if FileId::from(&lock.metadata()?) != id
+        let lock = DirectoryLock::acquire(open_dir(&base)?)?;
+        if FileId::from(&lock.file.metadata()?) != id
             || ancestry(parent)? != binding.ancestors
             || FileId::private(&base, true)? != id
         {
@@ -157,7 +200,7 @@ impl Scope {
         let key = serde_json::to_vec(&(V1, id, uid())).map_err(|_| Fault::Io)?;
         if new {
             create(&index, &key)?;
-            lock.sync_all()?;
+            lock.file.sync_all()?;
             open_dir(parent)?.sync_all()?;
         }
         let marker = FileId::private(&index, false)?;
@@ -198,7 +241,7 @@ impl Scope {
     pub fn validate(&self) -> Result<()> {
         if ancestry(self.parent())? != self.binding.ancestors
             || FileId::private(&self.base, true)? != self.id
-            || FileId::from(&self.lock.metadata()?) != self.id
+            || FileId::from(&self.lock.file.metadata()?) != self.id
             || FileId::private(&self.base.join("scope"), false)? != self.marker
         {
             return Err(Fault::Directory);
@@ -223,8 +266,12 @@ impl Scope {
         self.binding.clone()
     }
     pub fn sync(&self) -> Result<()> {
-        self.lock.sync_all()?;
+        self.lock.file.sync_all()?;
         Ok(())
+    }
+
+    pub(super) fn unlock(mut self) -> Result<()> {
+        self.lock.unlock()
     }
 
     pub fn pin(&mut self, state: &State) -> Result<()> {
@@ -509,11 +556,160 @@ impl Scope {
         // Retain the exclusive lock on the unique relevant scope through the
         // final synced record. Unrelated ancestors no longer need to be held.
         let mut scope = held.swap_remove(selected);
+        for other in held {
+            other.unlock()?;
+        }
         if scope.parent() != nearest {
             scope.binding.prefix = Some((levels, before));
             scope.prefix = Some(nearest.to_owned());
         }
         budget.check()?;
         Ok(scope)
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+    use crate::cluster::tests::{CANCEL_AT, input};
+    use std::cell::Cell;
+
+    thread_local! {
+        static KEEP_COPY: Cell<bool> = const { Cell::new(false) };
+        static COPY: Cell<Option<File>> = const { Cell::new(None) };
+        pub(super) static FAIL_UNLOCK: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn capture(file: &File) {
+        if KEEP_COPY.take() {
+            COPY.set(Some(file.try_clone().unwrap()));
+        }
+    }
+
+    #[test]
+    fn a_duplicate_cannot_extend_the_scope_or_unlock_its_successor() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let input = input(root);
+        let acquire = || Scope::open(&input, root, 1, false);
+        let first = Scope::open(&input, root, 1, true).unwrap();
+        // Same open file description, as with a child between fork and exec.
+        let inherited = first.lock.file.try_clone().unwrap();
+        assert!(matches!(acquire(), Err(Fault::ActiveOwner)));
+        drop(first);
+        let second = acquire().unwrap();
+        drop(inherited);
+        assert!(matches!(acquire(), Err(Fault::ActiveOwner)));
+        drop(second);
+        assert!(acquire().is_ok());
+    }
+
+    #[test]
+    fn invalid_index_releases_the_lock_before_scope_construction() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let input = input(root);
+        Scope::open(&input, root, 1, true)
+            .unwrap()
+            .unlock()
+            .unwrap();
+        let index = root.join(SCOPE).join("scope");
+        let original = fs::read(&index).unwrap();
+        fs::write(&index, b"invalid").unwrap();
+        KEEP_COPY.set(true);
+        assert!(matches!(
+            Scope::open(&input, root, 1, false),
+            Err(Fault::Directory)
+        ));
+        let copy = COPY.take().unwrap();
+        fs::write(&index, original).unwrap();
+        let second = Scope::open(&input, root, 1, false).unwrap();
+        drop(copy);
+        assert!(matches!(
+            Scope::open(&input, root, 1, false),
+            Err(Fault::ActiveOwner)
+        ));
+        second.unlock().unwrap();
+    }
+
+    #[test]
+    fn only_the_selected_lock_survives_discovery_and_covers_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let child = root.join("child");
+        fs::create_dir(&child).unwrap();
+        let input = input(&child);
+        let mut report = check(&input, &AtomicBool::new(true), None);
+        let budget = Budget {
+            deadline: Instant::now() + Duration::from_secs(10),
+            cancel: None,
+        };
+        Scope::open(&input, root, 2, true)
+            .unwrap()
+            .unlock()
+            .unwrap();
+        KEEP_COPY.set(true);
+        let mut journal = Journal::open(&input, &child, None, &mut report, budget).unwrap();
+        let ancestor = COPY.take().unwrap();
+        assert_eq!(
+            FileId::from(&ancestor.metadata().unwrap()),
+            FileId::private(&root.join(SCOPE), true).unwrap()
+        );
+        Scope::open(&input, root, 2, false)
+            .unwrap()
+            .unlock()
+            .unwrap();
+        let selected = journal.scope_lock.lock.file.try_clone().unwrap();
+        let contend = || Scope::open(&input, &child, 1, false);
+        assert!(matches!(contend(), Err(Fault::ActiveOwner)));
+        journal.state.released = vec![Resource::Child, Resource::Directory];
+        journal.record(Phase::Removing).unwrap();
+        journal.release(budget.deadline).unwrap();
+        assert!(journal.root.join(receipt::NAME).is_file());
+        assert!(!witness_path(&child).exists());
+        assert!(matches!(contend(), Err(Fault::ActiveOwner)));
+        journal.close().unwrap();
+        let next = contend().unwrap();
+        drop((ancestor, selected));
+        assert!(matches!(contend(), Err(Fault::ActiveOwner)));
+        next.unlock().unwrap();
+    }
+
+    #[test]
+    fn system_errors_are_distinct_from_contention() {
+        assert_eq!(
+            DirectoryLock::failure(fs::TryLockError::WouldBlock),
+            Fault::ActiveOwner
+        );
+        let error = fs::TryLockError::Error(io::ErrorKind::PermissionDenied.into());
+        assert_eq!(DirectoryLock::failure(error), Fault::Io);
+    }
+
+    #[test]
+    fn unlock_failure_preserves_cancellation_and_durable_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let input = input(root);
+        CANCEL_AT.set(Some(Phase::Private));
+        FAIL_UNLOCK.set(true);
+        let report = check(&input, &AtomicBool::new(false), None);
+        CANCEL_AT.set(None);
+        assert_eq!(report.error, Some(Fault::Cancelled));
+        assert!(matches!(
+            report.failures.as_slice(),
+            [Failure {
+                resource: Resource::Directory,
+                cause: Fault::Io
+            }]
+        ));
+        assert!(!report.passed && !report.benchmark_sample);
+        assert!(
+            root.join(report.evidence.unwrap())
+                .join(receipt::NAME)
+                .is_file()
+        );
+        assert!(!witness_path(root).exists());
+        let retry = check(&input, &AtomicBool::new(false), report.run_id.as_deref());
+        assert!(retry.passed);
     }
 }

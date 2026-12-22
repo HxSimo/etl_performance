@@ -200,7 +200,7 @@ fn journal_history_cost() {
 
 #[test]
 fn cancel_during_chain_audit_prevents_allocation() {
-    let lab = History::new(1, 200);
+    let mut lab = History::new(1, 200);
     let cancel = Arc::new(AtomicBool::new(false));
     COUNTS.take();
     CANCEL_READ.set(Some((73, cancel.clone())));
@@ -209,6 +209,7 @@ fn cancel_during_chain_audit_prevents_allocation() {
     assert_eq!(report.error, Some(Fault::Cancelled));
     assert_eq!(fs::read_dir(lab.dir.path().join(SCOPE)).unwrap().count(), 2);
     assert_eq!(COUNTS.get().snapshots, 73);
+    lab.discover().unwrap();
 }
 
 #[test]
@@ -271,7 +272,7 @@ impl Journal {
 
 #[test]
 fn deadline_before_mkdir_never_allocates_or_starts_setup() {
-    let lab = History::new(1, 4);
+    let mut lab = History::new(1, 4);
     EXPIRE.set(true);
     let r = check(&lab.input, &AtomicBool::new(false), None);
     assert_eq!(r.execution, Execution::TimedOut);
@@ -279,6 +280,7 @@ fn deadline_before_mkdir_never_allocates_or_starts_setup() {
     assert_eq!(r.cleanup, Cleanup::NotAcquired);
     assert!(r.run_id.is_none() && r.native.is_none() && r.compose.is_none());
     assert_eq!(fs::read_dir(lab.dir.path().join(SCOPE)).unwrap().count(), 2);
+    lab.discover().unwrap();
 }
 
 #[test]
@@ -335,7 +337,8 @@ fn missing_receipt_requires_a_full_migration_and_recovery_always_audits() {
         &AtomicBool::new(false),
         Some("0000000000000001"),
     );
-    assert!(other.passed && !receipt.exists());
+    assert!(other.passed, "{:?} {:?}", other.error, other.failures);
+    assert!(!receipt.exists());
     let (_, counts) = lab.discover().unwrap();
     assert_eq!((counts.logs, counts.snapshots, counts.proofs), (1, 12, 1));
     assert_eq!(fs::read(&log).unwrap(), original);
