@@ -390,6 +390,7 @@ impl Lease<'_> {
         listeners(e, status, pid, port, &socket_path)?;
         e.pid_file = Some(file_id);
         Ok(sql::Identity {
+            pid,
             data,
             socket,
             port,

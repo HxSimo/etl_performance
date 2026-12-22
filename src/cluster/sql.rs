@@ -40,12 +40,31 @@ impl Identity {
 }
 
 pub(super) struct Identity {
+    pub pid: u32,
     pub data: PathBuf,
     pub socket: PathBuf,
     pub port: u16,
     pub listen: &'static str,
     pub started: u64,
     pub system_identifier: u64,
+}
+
+// PgStartTime and the lock file's MyStartTime are sampled separately.
+// The PID is in the server's namespace, not necessarily the host's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionProof {
+    pid: u32,
+    pidfile_epoch_s: u64,
+    start_epoch_us: u64,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(super) struct SqlStamp {
+    system_identifier: u64,
+    started: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proof: Option<SessionProof>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,19 +74,34 @@ pub(super) struct Server {
     start_epoch_s: u64,
     slots: u64,
     settings: BTreeMap<String, String>,
+    // Omit on re-encoding old v1 histories, including terminal receipts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proof: Option<SessionProof>,
 }
 
 impl Server {
-    pub fn stamp(&self) -> Option<Stamp> {
-        Some(Stamp {
+    pub fn stamp(&self) -> Option<SqlStamp> {
+        Some(SqlStamp {
             system_identifier: self.system_identifier.parse().ok()?,
             started: self.start_epoch_s,
+            proof: self.proof,
+        })
+    }
+
+    pub fn complete(&self) -> bool {
+        self.proof.is_some_and(|p| {
+            p.pid > 0
+                && p.pidfile_epoch_s > 0
+                && self.start_epoch_s > 0
+                && p.start_epoch_us / 1_000_000 == self.start_epoch_s
         })
     }
 
     pub fn matches(&self, id: &Identity) -> bool {
         self.system_identifier == id.system_identifier.to_string()
-            && self.start_epoch_s == id.started
+            && self
+                .proof
+                .is_some_and(|p| p.pid == id.pid && p.pidfile_epoch_s == id.started)
     }
 }
 
@@ -87,13 +121,23 @@ pub(super) fn psql(host: &str, port: u16) -> Vec<String> {
         .map(|key| format!("'{key}',current_setting('{key}')"))
         .collect::<Vec<_>>()
         .join(",");
+    // The existing bootstrap role can read this fixed, bounded PGDATA file.
+    // Require three complete lines. Return only numeric identity fields.
     let query = format!(
-        "BEGIN READ ONLY; SELECT json_build_object(
+        "BEGIN READ ONLY;
+        WITH lockfile AS MATERIALIZED (
+            SELECT pg_catalog.regexp_match(
+                pg_catalog.pg_read_file('postmaster.pid', 0, 8192),
+                E'^([1-9][0-9]{{0,9}})\\n[^\\n]+\\n([1-9][0-9]{{0,18}})\\n') AS fields
+        )
+        SELECT json_build_object(
         'system_identifier',(pg_control_system()).system_identifier::text,
         'start_epoch_s',floor(extract(epoch from pg_postmaster_start_time()))::bigint,
+        'proof',json_build_object('pid',fields[1]::integer,'pidfile_epoch_s',fields[2]::bigint,
+            'start_epoch_us',(extract(epoch from pg_postmaster_start_time()) * 1000000)::bigint),
         'slots',(select count(*) from pg_replication_slots),
         'settings',json_build_object({keys},'collate',datcollate,'ctype',datctype))
-        FROM pg_database WHERE datname=current_database(); COMMIT;"
+        FROM pg_database CROSS JOIN lockfile WHERE datname=current_database(); COMMIT;"
     );
     [
         "-X",
@@ -116,10 +160,22 @@ pub(super) fn psql(host: &str, port: u16) -> Vec<String> {
     .to_vec()
 }
 
-pub(super) fn verify(mut server: Server, id: &Identity) -> Result<Server> {
-    if !server.matches(id) {
+pub(super) fn verify(mut server: Server, id: &Identity, prior: Option<&Server>) -> Result<Server> {
+    // A missing file observation cannot prove a match. Keep a positive
+    // contradiction even when some other required field is unavailable.
+    let conflict = match server.proof {
+        None => server.system_identifier != id.system_identifier.to_string(),
+        Some(_) => {
+            !server.matches(id)
+                || prior.is_some_and(|old| {
+                    old.proof != server.proof || old.start_epoch_s != server.start_epoch_s
+                })
+        }
+    };
+    if conflict {
         return Err(Fault::IdentityConflict);
     }
+    let complete = server.complete();
     let settings = &mut server.settings;
     let port = id.port.to_string();
     let expected = [
@@ -137,7 +193,7 @@ pub(super) fn verify(mut server: Server, id: &Identity) -> Result<Server> {
     {
         return Err(Fault::IdentityConflict);
     }
-    if expected.iter().any(|(key, _)| !settings.contains_key(*key)) {
+    if !complete || expected.iter().any(|(key, _)| !settings.contains_key(*key)) {
         return Err(Fault::Identity);
     }
     let version = settings
@@ -179,6 +235,7 @@ mod tests {
     #[test]
     fn read_only_gate_rejects_mismatches_and_unknown_output() {
         let id = Identity {
+            pid: 17,
             data: "/owned".into(),
             socket: "/socket".into(),
             port: 12345,
@@ -190,9 +247,30 @@ mod tests {
         for (k, v) in TUNING {
             settings[k] = json!(v);
         }
-        let correct =
-            json!({"system_identifier":"14","start_epoch_s":12,"slots":0,"settings":settings});
-        verify(serde_json::from_value(correct.clone()).unwrap(), &id).unwrap();
+        let correct = json!({"system_identifier":"14","start_epoch_s":12,"slots":0,"settings":settings,
+                "proof":{"pid":17,"pidfile_epoch_s":12,"start_epoch_us":12000001}});
+        let first = verify(serde_json::from_value(correct.clone()).unwrap(), &id, None).unwrap();
+        for proof in [
+            json!(null),
+            json!({"pid":17}),
+            json!({"pid":null,"pidfile_epoch_s":null,"start_epoch_us":12000001}),
+            json!({"pid":"17","pidfile_epoch_s":12,"start_epoch_us":12000001}),
+            json!({"pid":17,"pidfile_epoch_s":12,"start_epoch_us":0}),
+        ] {
+            let mut bad = correct.clone();
+            bad["proof"] = proof;
+            let parsed = serde_json::from_value(bad).map_err(|_| Fault::Identity);
+            assert_eq!(
+                parsed.and_then(|s| verify(s, &id, None)),
+                Err(Fault::Identity)
+            );
+        }
+        let mut changed = first.clone();
+        changed.proof.as_mut().unwrap().start_epoch_us += 1;
+        assert_eq!(
+            verify(changed, &id, Some(&first)),
+            Err(Fault::IdentityConflict)
+        );
         for (k, v) in [
             ("port", "5432"),
             ("server_version_num", "190000"),
@@ -206,7 +284,7 @@ mod tests {
         ] {
             let mut bad = correct.clone();
             bad["settings"][k] = json!(v);
-            assert!(verify(serde_json::from_value(bad).unwrap(), &id).is_err());
+            assert!(verify(serde_json::from_value(bad).unwrap(), &id, None).is_err());
         }
         for (k, v) in [
             ("system_identifier", json!("15")),
@@ -215,7 +293,7 @@ mod tests {
         ] {
             let mut bad = correct.clone();
             bad[k] = v;
-            assert!(verify(serde_json::from_value(bad).unwrap(), &id).is_err());
+            assert!(verify(serde_json::from_value(bad).unwrap(), &id, None).is_err());
         }
     }
 }

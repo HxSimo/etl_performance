@@ -266,6 +266,8 @@ fn read(root: &Path, scope: FileId, budget: Budget<'_>) -> Result<Audit> {
                     || prior.plan != state.plan
                     || prior.owner != state.owner
                     || prior.binding != state.binding
+                    || (prior.reference.is_some() && prior.reference != state.reference)
+                    || (prior.server.is_some() && prior.server != state.server)
             })
             || (state.phase == Phase::Released
                 && last
@@ -348,6 +350,21 @@ impl Journal {
             }
             if state.phase != Phase::Released && state.owner.alive()? {
                 return Err(Fault::ActiveOwner);
+            }
+            // A crash during first inspection can lose the SQL observation.
+            // Never install a fresh baseline on recovery or promote an old
+            // seconds-only server. Existing conflicts retain their own path.
+            if state.phase != Phase::Released
+                && state.conflict.is_none()
+                && match &state.server {
+                    Some(server) => !server.complete() || state.reference.is_none(),
+                    None => {
+                        state.reference.is_some()
+                            || matches!(state.phase, Phase::Inspect | Phase::Verified)
+                    }
+                }
+            {
+                return Err(Fault::UnverifiedHistory);
             }
             budget.check()?;
             (state, chain, Some(stamp))

@@ -105,7 +105,10 @@ elif kind=='exec':
     if any(s.endswith('/psql') for s in args):
         audit('psql')
         assert all(a in args for a in ('-X','-w','ON_ERROR_STOP=1'))
-        assert 'BEGIN READ ONLY' in args[args.index('-c')+1]
+        sql=args[args.index('-c')+1]
+        assert sql.startswith('BEGIN READ ONLY') and sql.endswith('COMMIT;')
+        assert "pg_catalog.pg_read_file('postmaster.pid', 0, 8192)" in sql
+        assert 'extract(epoch from pg_postmaster_start_time()) * 1000000' in sql
         secret=pathlib.Path('pass').read_text().strip()
         assert all(secret not in a for a in args)
         host=args[args.index('-h')+1]
@@ -117,7 +120,16 @@ elif kind=='exec':
                 (root/'once').touch()
             if case=='before-stop' and (root/'calls').read_text().count('private')==2:
                 (root/'started').write_text('1235')
-            print((root/'server').read_text(),flush=True)
+            if case=='denied': sys.exit(1)
+            row=json.loads((root/'server').read_text())
+            if case=='missing': del row['proof']
+            if case=='truncated': row['proof']['pidfile_epoch_s']=None
+            if case=='first-pid': row['proof']['pid']+=1
+            if case=='first-line3': row['proof']['pidfile_epoch_s']+=1
+            if case=='release-us' and (root/'calls').read_text().count('private')==2:
+                row['proof']['start_epoch_us']+=1
+            print(json.dumps(row),flush=True)
+            if case=='first-line3': sys.exit(1)
         else:
             assert host=='/run/lab.socket' and '-i' in args and args[-2:]==['-f','-']
             assert 'PGREQUIREAUTH=scram-sha-256' in args and 'PGPASSFILE=/run/lab.pgpass' in args
@@ -142,7 +154,10 @@ elif kind=='exec':
             line=sock.makefile().readline()
             if not line.startswith('verified '): sys.exit(1)
             audit('host')
-            print(line[9:].strip(),flush=True)
+            row=json.loads(line[9:])
+            if case=='handoff-us' and (root/'calls').read_text().count('host')==2:
+                row['proof']['start_epoch_us']+=1
+            print(json.dumps(row),flush=True)
             if sys.stdin.read()=='\\q\n': audit('handoff')
     elif args[-1]=='/proc/net/tcp': print(' 0: 00000000:1538 88888888:0000 01')
     elif case=='wait': print('waiting')

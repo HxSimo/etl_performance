@@ -78,7 +78,7 @@ fn main() {
             record("SIGINT");
             if matches!(
                 case.as_str(),
-                "ok" | "timeout"
+                "ok" | "next-second" | "later" | "timeout"
                     | "cancel-starting"
                     | "cancel-sql"
                     | "wrong-version"

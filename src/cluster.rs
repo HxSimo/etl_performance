@@ -202,7 +202,7 @@ fn free(path: &Path) -> Option<u64> {
 enum Conflict {
     Ownership,
     Independent(sql::Stamp),
-    Sql(Option<sql::Stamp>),
+    Sql(Option<sql::SqlStamp>),
 }
 
 #[derive(Clone, Copy)]
@@ -368,7 +368,7 @@ impl<'b> Lease<'b> {
     fn verify(&mut self, bytes: &[u8], id: &sql::Identity) -> Result<sql::Server> {
         let server: sql::Server = serde_json::from_slice(bytes).map_err(|_| Fault::Identity)?;
         let observed = server.stamp();
-        match sql::verify(server, id) {
+        match sql::verify(server, id, self.journal.state.server.as_ref()) {
             Err(Fault::IdentityConflict) => Err(self.conflict(Conflict::Sql(observed))),
             other => other,
         }

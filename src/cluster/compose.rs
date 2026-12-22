@@ -618,6 +618,8 @@ impl Lease<'_> {
             return Err(Fault::Identity);
         }
         Ok(sql::Identity {
+            // PROOF requires the final postmaster and the PID file to agree.
+            pid: 1,
             data: DATA.into(),
             socket: SOCKET_DIR.into(),
             port: 5432,

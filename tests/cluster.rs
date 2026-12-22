@@ -214,6 +214,7 @@ fn wrong_compose_identity_never_authorizes_stop_or_deletion() {
 
 fn server(system: u64, data: &str, socket: &str, port: u16, listen: &str) -> Value {
     serde_json::json!({"system_identifier":system.to_string(),"start_epoch_s":1234,"slots":0,
+        "proof":{"pid":1,"pidfile_epoch_s":1234,"start_epoch_us":1_234_000_001},
         "settings":{"server_version":"18.7","server_version_num":"180007","data_directory":data,
         "unix_socket_directories":socket,"listen_addresses":listen,"port":port.to_string(),
         "collate":"C","ctype":"C","server_encoding":"UTF8","timezone":"UTC","wal_level":"logical",
@@ -227,14 +228,21 @@ fn server(system: u64, data: &str, socket: &str, port: u16, listen: &str) -> Val
 fn simulated_compose_cycles() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    for system in [111, 222, 333] {
+    for (system, clock) in [
+        (111, 1_234_000_001),
+        (222, 1_235_003_559),
+        (332, 1_249_000_000),
+        (333, 1_249_000_000),
+    ] {
         fs::write(root.join("calls"), "").unwrap();
         docker_server(root, system, 1234);
+        set_sql_clock(root, clock);
         let case = if system == 333 { "fail-stop" } else { "ok" };
         let report = served(root, case, Route::Good);
         assert_eq!(report["execution"], "succeeded", "{report}");
         assert!(calls(root).iter().any(|s| s == "handoff"));
         assert_eq!(report["server"]["system_identifier"], system.to_string());
+        assert_eq!(report["server"]["proof"]["start_epoch_us"], clock);
         assert_eq!(
             counts(root),
             [4, 2, 2, 1, if system == 333 { 0 } else { 3 }]
@@ -338,11 +346,15 @@ case=(root/'case').read_text()
 with (root/'calls').open('a') as f: print('psql',file=f)
 if (root/'stopping').exists(): (root/'late-sql').touch()
 obj=json.loads((root/'server').read_text())
+obj['proof']['pid']=int(pathlib.Path('data/postmaster.pid').read_text().splitlines()[0])
 obj['settings'].update(port=sys.argv[sys.argv.index('-p')+1],data_directory=str(pathlib.Path('data').absolute()),unix_socket_directories=str(pathlib.Path('socket').absolute()))
 if case=='wrong-data': obj['settings']['data_directory']='/unrelated'
 if case=='wrong-server' and sys.argv[sys.argv.index('-h')+1]=='127.0.0.1': obj['system_identifier']='9999'
 if case=='wrong-version':obj['settings']['server_version_num']='190000'
-if case=='wrong-start':obj['start_epoch_s']=1235
+if case=='wrong-start':obj['proof']['pidfile_epoch_s']+=1
+if case=='wrong-pid':obj['proof']['pid']+=1
+if (root/'calls').read_text().count('psql')=={'tcp-us':2,'handoff-us':3,'release-us':4}.get(case):
+    obj['proof']['start_epoch_us']+=1
 if case=='slots':obj['slots']=1
 if case=='cancel-sql':os.kill(os.getppid(),15)
 if case=='handoff-stopping' and (root/'calls').read_text().count('psql')==3:
@@ -372,12 +384,18 @@ fn simulated_native_cycles_and_failures() {
     for (i, case) in [
         "ok",
         "ok",
+        "next-second",
+        "later",
         "startup",
         "timeout",
         "wrong-data",
         "wrong-server",
         "wrong-version",
         "wrong-start",
+        "wrong-pid",
+        "tcp-us",
+        "handoff-us",
+        "release-us",
         "changed-proof",
         "before-signal",
         "slots",
@@ -410,11 +428,26 @@ fn simulated_native_cycles_and_failures() {
             server(system, "", "", 0, "127.0.0.1").to_string(),
         )
         .unwrap();
+        let clock = match *case {
+            "next-second" => 1_235_003_559,
+            "later" => 1_249_000_000,
+            _ => 1_234_000_001,
+        };
+        set_sql_clock(&bin, clock);
         let report = cycle(root, &["--pg-bindir", "bin"]);
-        assert_eq!(report["passed"], *case == "ok", "{case} {report}");
+        let success = matches!(*case, "ok" | "next-second" | "later");
+        assert_eq!(report["passed"], success, "{case} {report}");
         if matches!(
             *case,
-            "wrong-data" | "wrong-start" | "wrong-server" | "changed-proof" | "before-signal"
+            "wrong-data"
+                | "wrong-start"
+                | "wrong-pid"
+                | "tcp-us"
+                | "handoff-us"
+                | "release-us"
+                | "wrong-server"
+                | "changed-proof"
+                | "before-signal"
         ) {
             // The test process exits voluntarily only after the refusal.
             let recover = cycle(
@@ -427,7 +460,7 @@ fn simulated_native_cycles_and_failures() {
                 ],
             );
             assert_eq!(recover["error"], "identity_conflict", "{recover}");
-            if *case == "before-signal" {
+            if matches!(*case, "before-signal" | "release-us") {
                 assert_eq!(report["failures"][0]["cause"], "identity_conflict");
                 assert_eq!(calls(&bin).len(), 4);
                 assert!(bin.join("handoff").exists());
@@ -435,7 +468,11 @@ fn simulated_native_cycles_and_failures() {
                 assert_eq!(report["error"], "identity_conflict", "{report}");
                 assert_eq!(
                     calls(&bin).len(),
-                    if *case == "wrong-server" { 2 } else { 1 }
+                    match *case {
+                        "wrong-server" | "tcp-us" => 2,
+                        "handoff-us" => 3,
+                        _ => 1,
+                    }
                 );
                 assert!(!bin.join("handoff").exists());
             }
@@ -469,15 +506,25 @@ fn simulated_native_cycles_and_failures() {
             report["native"]["postmaster"].is_object() && *case != "startup",
             "{case} {report}"
         );
-        if *case == "ok" {
+        if success {
             assert_eq!(calls(&bin).len(), 4);
             assert!(bin.join("handoff").exists());
+            assert_eq!(report["server"]["system_identifier"], system.to_string());
+            assert_eq!(report["server"]["proof"]["start_epoch_us"], clock);
+            assert_eq!(
+                report["server"]["proof"]["pid"],
+                report["native"]["postmaster"]["pid"]
+            );
+            assert_eq!(
+                fs::read_to_string(bin.join("signals"))
+                    .unwrap()
+                    .lines()
+                    .count(),
+                1
+            );
+            continue;
         }
         let expected = match *case {
-            "ok" => {
-                assert_eq!(report["server"]["system_identifier"], system.to_string());
-                continue;
-            }
             "startup" => "startup",
             "timeout" => "deadline",
             "wrong-version" => "wrong_version",
@@ -747,7 +794,34 @@ fn docker_server(root: &Path, system: u64, started: u64) {
         "*",
     );
     reply["start_epoch_s"] = started.into();
+    reply["proof"]["pidfile_epoch_s"] = started.into();
+    reply["proof"]["start_epoch_us"] = (started * 1_000_000 + 1).into();
     fs::write(root.join("server"), reply.to_string()).unwrap();
+}
+
+fn set_sql_clock(root: &Path, micros: u64) {
+    let path = root.join("server");
+    let mut reply: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    reply["start_epoch_s"] = (micros / 1_000_000).into();
+    reply["proof"]["start_epoch_us"] = micros.into();
+    fs::write(path, reply.to_string()).unwrap();
+}
+
+#[test]
+fn pid_file_and_sql_clocks_can_cross_a_second() {
+    let dir = scope::lab();
+    let root = dir.path();
+    docker_server(root, 333, 1234);
+    set_sql_clock(root, 1_235_003_559);
+    // Fail the next independent gate so this test needs no TCP listener.
+    let first = fake_docker(root, "offline-fail-stop", 54321);
+    assert_eq!(first["error"], "helper");
+    assert_eq!(first["server"]["start_epoch_s"], 1235);
+    assert_eq!(last_snapshot(root)["reference"]["started"], 1234);
+    assert_eq!(counts(root), [2, 2, 0, 1, 0]);
+    fs::write(root.join("case"), "ok").unwrap();
+    assert_eq!(docker_recover(root, &first)["cleanup"], "released");
+    assert_eq!(counts(root), [3, 3, 0, 2, 3]);
 }
 
 fn calls(root: &Path) -> Vec<String> {
@@ -971,7 +1045,7 @@ fn assert_frozen(root: &Path, r: &Value) {
 
 #[test]
 fn first_sql_and_between_inspections_conflicts_freeze_every_dependent_object() {
-    for case in ["first", "between"] {
+    for case in ["first", "between", "first-pid", "first-line3"] {
         let dir = scope::lab();
         let root = dir.path();
         docker_server(root, 333, 1234);
@@ -986,16 +1060,138 @@ fn first_sql_and_between_inspections_conflicts_freeze_every_dependent_object() {
         assert_eq!(r["error"], "identity_conflict", "{r}");
         assert_eq!(counts(root), [1, 1, 0, 0, 0]);
         assert_eq!(r["released"], serde_json::json!(["child"]));
-        let source = if case == "first" {
-            "sql"
-        } else {
+        let source = if case == "between" {
             "independent"
+        } else {
+            "sql"
         };
         assert_eq!(
             last_snapshot(root)["conflict"][source]["system_identifier"],
-            444
+            if case.starts_with("first-") { 333 } else { 444 }
         );
         assert_frozen(root, &r);
+    }
+}
+
+#[test]
+fn unavailable_session_proof_never_grants_a_lease() {
+    for case in ["missing", "truncated", "denied"] {
+        let dir = scope::lab();
+        let root = dir.path();
+        docker_server(root, 333, 1234);
+        let r = fake_docker(root, case, 54321);
+        assert_eq!(
+            r["error"],
+            if case == "denied" {
+                "helper"
+            } else {
+                "identity"
+            }
+        );
+        assert!(r["server"].is_null());
+        assert_eq!(r["passed"], false);
+        // No validated session. Cleanup still has independent ownership.
+        assert_eq!(r["cleanup"], "released");
+        assert_eq!(counts(root), [1, 1, 0, 1, 3]);
+    }
+}
+
+#[test]
+fn recovery_rejects_a_one_microsecond_change_before_stop() {
+    let dir = scope::lab();
+    let root = dir.path();
+    docker_server(root, 333, 1234);
+    let first = fake_docker(root, "offline-fail-stop", 54321);
+    assert_eq!(first["error"], "helper");
+    fs::write(root.join("calls"), "").unwrap();
+    fs::write(root.join("case"), "ok").unwrap();
+    set_sql_clock(root, 1_234_000_002);
+    let r = docker_recover(root, &first);
+    assert_eq!(r["error"], "identity_conflict");
+    assert_eq!(r["server"], first["server"]);
+    let state = last_snapshot(root);
+    assert_eq!(state["server"]["proof"]["start_epoch_us"], 1_234_000_001);
+    assert_eq!(
+        state["conflict"]["sql"]["proof"]["start_epoch_us"],
+        1_234_000_002
+    );
+    assert_eq!(counts(root), [1, 1, 0, 0, 0]);
+    assert_frozen(root, &r);
+}
+
+#[test]
+fn interrupted_and_legacy_inspections_cannot_establish_a_new_baseline() {
+    for case in ["reference", "before-persist", "legacy", "legacy-conflict"] {
+        let dir = scope::lab();
+        let root = dir.path();
+        docker_server(root, 333, 1234);
+        let conflict = case == "legacy-conflict";
+        let r = fake_docker(
+            root,
+            if conflict {
+                "first-line3"
+            } else {
+                "offline-fail-stop"
+            },
+            54321,
+        );
+        let path = run_folder(root).join("journal.jsonl");
+        // Test objects only. Cut at an actual durable boundary or recreate
+        // pre-F9 wire bytes and checksums outside the current serializer.
+        let status = Command::new("python3")
+            .args([
+                "-c",
+                r#"
+import hashlib,json,pathlib,sys
+path,case=pathlib.Path(sys.argv[1]),sys.argv[2]
+digest=lambda b:hashlib.sha256(b).hexdigest()
+encode=lambda v:json.dumps(v,ensure_ascii=False,separators=(',',':')).encode()
+lines=path.read_bytes().splitlines(keepends=True)
+states=[json.loads(line)[2] for line in lines]
+if case=='reference':
+    n=next(i for i,s in enumerate(states) if s.get('reference'))
+    assert states[n]['phase']=='waiting'
+    lines=lines[:n+1]
+elif case=='before-persist':
+    n=next(i for i,s in enumerate(states) if s['server'])
+    assert states[n-1]['phase']=='inspect' and not states[n-1]['helper']
+    lines=lines[:n]
+else:
+    lines=[]
+    prev=digest(b'etl-pg-v1')
+    for s in states:
+        if s['server']:del s['server']['proof']
+        if s.get('conflict'):
+            assert case=='legacy-conflict'
+            s['conflict']['sql']={'system_identifier':333,'started':1235}
+        line=encode([prev,digest(encode(s)),s])+b'\n'
+        lines.append(line)
+        prev=digest(line)
+    assert b'"proof"' not in b''.join(lines)
+path.write_bytes(b''.join(lines))
+"#,
+            ])
+            .arg(&path)
+            .arg(case)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let original = fs::read(&path).unwrap();
+        let before = counts(root);
+        if conflict {
+            assert_eq!(last_snapshot(root)["conflict"]["sql"]["started"], 1235);
+            assert_frozen(root, &r);
+        } else {
+            for _ in 0..2 {
+                let retry = docker_recover(root, &r);
+                assert_eq!(retry["error"], "unverified_history", "{case} {retry}");
+                assert_eq!(retry["cleanup"], "unverified");
+                assert!(run_folder(root).join("work").is_dir());
+            }
+        }
+        assert_eq!(counts(root), before);
+        assert_eq!(fs::read(path).unwrap(), original);
+        assert!(!run_folder(root).join("release.json").exists());
     }
 }
 
@@ -1044,6 +1240,8 @@ fn simulated_route_refusal_reassignment_and_last_stop_gate() {
         (Route::Gone, "ok", [3, 2, 1, 1, 3]),
         (Route::Reassigned, "ok", [3, 1, 2, 0, 0]),
         (Route::Good, "before-stop", [4, 2, 2, 0, 0]),
+        (Route::Good, "handoff-us", [3, 1, 2, 0, 0]),
+        (Route::Good, "release-us", [4, 2, 2, 0, 0]),
     ] {
         let dir = scope::lab();
         let root = dir.path();
@@ -1053,7 +1251,7 @@ fn simulated_route_refusal_reassignment_and_last_stop_gate() {
         assert_eq!(counts(root), expected, "{route:?} {r}");
         assert_eq!(
             calls(root).iter().any(|s| s == "handoff"),
-            case == "before-stop"
+            matches!(case, "before-stop" | "release-us")
         );
         if expected[3] == 0 {
             assert_frozen(root, &r);

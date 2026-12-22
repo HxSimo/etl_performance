@@ -147,6 +147,41 @@ impl History {
 }
 
 #[test]
+fn released_v1_server_and_receipt_survive_repeated_full_audits() {
+    let mut lab = History::new(0, 4);
+    let mut j = Journal::open(&lab.input, lab.dir.path(), None, &mut lab.report, budget()).unwrap();
+    let run = j.state.run.clone();
+    let log = j.root.join(LOG);
+    let receipt = j.root.join("release.json");
+    j.state.reference = Some(sql::Stamp {
+        system_identifier: 333,
+        started: 1234,
+    });
+    let old = r#"{"system_identifier":"333","start_epoch_s":1234,"slots":0,"settings":{}}"#;
+    j.state.server = Some(serde_json::from_str(old).unwrap());
+    j.record(Phase::Inspect).unwrap();
+    j.state.released = vec![
+        Resource::Child,
+        Resource::Slots,
+        Resource::Cluster,
+        Resource::Directory,
+    ];
+    j.record(Phase::Removing).unwrap();
+    j.release(budget().deadline).unwrap();
+    j.close().unwrap();
+    let bytes = fs::read_to_string(&log).unwrap();
+    assert!(bytes.contains(old) && !bytes.contains(r#""proof""#));
+    let seal = fs::read(&receipt).unwrap();
+    for _ in 0..2 {
+        let report = check(&lab.input, &AtomicBool::new(false), Some(&run));
+        assert_eq!(report.cleanup, Cleanup::Released);
+        assert_eq!(serde_json::to_string(&report.server).unwrap(), old);
+        assert_eq!(fs::read_to_string(&log).unwrap(), bytes);
+        assert_eq!(fs::read(&receipt).unwrap(), seal);
+    }
+}
+
+#[test]
 fn released_history_does_not_decode_snapshots() {
     let mut lab = History::new(3, 12);
     let (_, first) = lab.discover().unwrap();
