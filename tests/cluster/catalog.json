@@ -1,0 +1,61 @@
+{
+  "database_oid": 5,
+  "slots": 0,
+  "schema": "public",
+  "name": "fixture",
+  "oid": 42,
+  "ordinary": true,
+  "unique_name": true,
+  "primary_key": [
+    1
+  ],
+  "columns": [
+    {
+      "position": 1,
+      "name": "id",
+      "builtin": true,
+      "kind": "int8",
+      "typmod": -1,
+      "required": true,
+      "dimensions": 0,
+      "element_oid": 0
+    },
+    {
+      "position": 2,
+      "name": "payload",
+      "builtin": true,
+      "kind": "_int4",
+      "typmod": -1,
+      "required": true,
+      "dimensions": 1,
+      "element_oid": 23
+    }
+  ],
+  "publication": {
+    "name": "bench_pub",
+    "oid": 43,
+    "explicit": true,
+    "unrestricted": true,
+    "effective": [
+      {
+        "schema": "public",
+        "name": "fixture",
+        "columns": [
+          "id",
+          "payload"
+        ],
+        "unfiltered": true
+      }
+    ]
+  },
+  "storage": {
+    "block_size": 8192,
+    "heap_main_bytes": 16384,
+    "heap_main_blocks": 2,
+    "index_bytes": 8192,
+    "toast": null,
+    "total_bytes": 32768,
+    "relpages": 1,
+    "reltuples": 30.0
+  }
+}

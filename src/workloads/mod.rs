@@ -246,6 +246,35 @@ impl Selection {
         })
     }
 
+    pub fn suite(&self) -> Option<&FileInfo> {
+        self.suite.as_ref()
+    }
+
+    pub fn selection_kind(&self) -> &str {
+        &self.selection
+    }
+
+    /// Check the plan binding and explicit overrides before individual use.
+    pub fn check_plan(&self, input: &crate::config::Resolved) -> Result<()> {
+        if self.summary.plan_sha256.as_ref() != Some(input.plan().digest()) {
+            return Err("resolve the selection against the requested plan".into());
+        }
+        if input.overrides().contains(&"widths")
+            && (self.groups.len() != 1
+                || self.groups[0].width != Some(input.plan().experiment().dataset.widths[0].into()))
+        {
+            return Err("--width conflicts with the selected workload".into());
+        }
+        if input.overrides().contains(&"rows")
+            && self.groups.iter().any(|g| {
+                g.overrides.contains_key("rows") || g.axes.iter().any(|a| a.path == "rows")
+            })
+        {
+            return Err("--rows conflicts with matrix.rows or overrides.rows".into());
+        }
+        Ok(())
+    }
+
     pub fn variants(&self) -> &[Variant] {
         &self.variants
     }

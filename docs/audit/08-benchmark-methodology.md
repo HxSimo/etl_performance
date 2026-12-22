@@ -37,7 +37,7 @@ from public.fixture;
 
 No RNG for values. Define generator version, SQL hash, N and width, seed = null. For order use a recorded seed (proposal 1329) and save the complete precomputed schedule, independent of generator randomness. Predictable adjacent integers favor compression. Add high-entropy values, negative bounds, null and empty lists and nullable elements as separate correctness or sensitivity fixtures with their own versioned generators. Never mix controls into the main series.
 
-Phase 1D.1 preserves these four shapes. The [offline source catalog and oracle](../workloads.md) define additional, explicitly selected controls and their identities.
+The [source catalog and oracle](../workloads.md) preserve these four shapes and define explicitly selected additional controls. Phase 1D.2 renders the effective variant as a closed SQL transaction. PostgreSQL generates values by logical position, with typed expressions in declaration order. The setup sequence is authenticated inspection, load and confirmed commit, standalone vacuum/analyze, explicit publication and locked catalog verification. The final count and key summary in the illustration are deferred to the single ordered read in 1D.3. Neither the load script hash nor planner statistics establish row contents. See [preparation and storage](../workloads.md#postgresql-preparation--1d2) for the hash boundary and footprint definitions.
 
 ## Sequence per trial
 

@@ -74,7 +74,7 @@ pub(super) fn command(path: &Path, work: &Path, token: &str) -> Command {
     cmd
 }
 
-fn capture(
+pub(super) fn capture(
     child: &mut Child,
     mut check: impl FnMut(&mut Child, &[u8]) -> Result<()>,
 ) -> Result<String> {
@@ -129,6 +129,21 @@ impl Lease<'_> {
         cmd: &mut Command,
         mut poll: impl FnMut(&mut Self, &mut Child, &[u8]) -> Result<()>,
     ) -> Result<String> {
+        self.supervise(cmd, |lease, child| {
+            capture(child, |child, bytes| {
+                lease.guard()?;
+                poll(lease, child, bytes)
+            })
+        })
+    }
+
+    // Only the driver differs between one-shot helpers and duplex sessions.
+    // The journal, process group, exit status and reaping rules are shared.
+    pub(super) fn supervise<T>(
+        &mut self,
+        cmd: &mut Command,
+        drive: impl FnOnce(&mut Self, &mut Child) -> Result<T>,
+    ) -> Result<T> {
         self.guard()?;
         let phase = self.journal.state.phase;
         self.journal.state.helper_intent = true;
@@ -142,10 +157,7 @@ impl Lease<'_> {
         let output = (|| {
             self.journal.state.helper = Process::read(child.id())?;
             self.journal.record(phase)?;
-            capture(&mut child, |child, bytes| {
-                self.guard()?;
-                poll(self, child, bytes)
-            })
+            drive(self, &mut child)
         })();
         // The unreaped direct child reserves this process group even on error.
         let killed = kill_process_group(pid, Signal::KILL);

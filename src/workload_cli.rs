@@ -68,16 +68,8 @@ pub fn with_plan(file: PathBuf, resolved: &Resolved, json: bool) -> Result<u8, I
         Ok(s) => s,
         Err(e) => return invalid(json, e),
     };
-    if resolved.overrides().contains(&"rows")
-        && selection
-            .groups()
-            .iter()
-            .any(|g| g.overrides.contains_key("rows") || g.axes.iter().any(|a| a.path == "rows"))
-    {
-        return invalid(
-            json,
-            "--rows conflicts with matrix.rows or overrides.rows".into(),
-        );
+    if let Err(e) = selection.check_plan(resolved) {
+        return invalid(json, e);
     }
     #[derive(serde::Serialize)]
     struct Report<'a> {

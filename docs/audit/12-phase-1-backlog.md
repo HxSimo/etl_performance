@@ -63,7 +63,7 @@ The [risk assessment](11-risk-assessment.md) maps to the following work. See the
 - **Tests** — Duplicate or missing key, off-by-one array, scalar/list distinction, null element, schema mismatch, stale OID, zero-row control and repeatability.
 - **Deliverables** — Fixture module, golden small vectors, generated source manifest and SQL hash.
 
-**Partial implementation · 1D.1.** The [TOML catalog, matrix resolver and Rust oracle](../workloads.md) support offline inspection. SQL rendering, source loading, publication, readback and certification remain open.
+**Partial implementation · 1D.2.** The [TOML resolver, SQL compiler and preparation protocol](../workloads.md) support offline selection and one fresh source per explicit variant. The intermediate description records the load hash, verified schema and publication, settings and footprint. Exact count, ordered key and cell verification and the observed logical digest remain open for 1D.3.
 
 ## 6 · Supervise stock COPY and capture native reports
 

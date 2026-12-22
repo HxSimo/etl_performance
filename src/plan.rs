@@ -68,8 +68,8 @@ pub struct Dataset {
 }
 
 impl Dataset {
-    pub(crate) fn validate(&self) -> Result<(), &'static str> {
-        match (self.scale, self.rows) {
+    pub(crate) fn validate_scale(&self, rows: u32) -> Result<(), &'static str> {
+        match (self.scale, rows) {
             (Scale::Smoke, 1_000)
             | (Scale::Reference, 100_000)
             | (Scale::Exploratory, 100_001..) => {}
@@ -79,6 +79,11 @@ impl Dataset {
                 );
             }
         }
+        Ok(())
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), &'static str> {
+        self.validate_scale(self.rows)?;
         let max = self.widths.last().ok_or("Select at least one width.")?;
         if !self.widths.is_sorted_by(|a, b| a < b) {
             return Err("Use unique widths in ascending order.");

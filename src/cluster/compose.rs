@@ -314,7 +314,11 @@ impl Lease<'_> {
             return Err(Fault::Docker);
         }
         if !self.releasing {
-            self.report.docker_storage.observe(free(path))?;
+            let available = free(path);
+            self.report.docker_storage.observe(available)?;
+            if self.journal.state.compose.is_none() {
+                require_capacity(available, self.load_bytes)?;
+            }
             self.docker_root = Some(path.to_owned());
         }
         Ok(Digest256::of(info.trim().as_bytes()))
@@ -598,7 +602,8 @@ impl Lease<'_> {
             .and_then(|s| s.parse::<u64>().ok())
             .and_then(|v| v.checked_mul(1024));
         if !self.releasing {
-            self.report.docker_storage.observe(free)?
+            self.report.docker_storage.observe(free)?;
+            require_capacity(free, self.load_bytes)?;
         }
         let bindir = fields.next().ok_or(Fault::MissingTool)?;
         if !matches!(bindir, "/usr/lib/postgresql/18/bin" | "/usr/local/bin") {

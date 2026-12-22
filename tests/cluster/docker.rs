@@ -157,6 +157,26 @@ elif kind=='exec':
             row=json.loads(line[9:])
             if case=='handoff-us' and (root/'calls').read_text().count('host')==2:
                 row['proof']['start_epoch_us']+=1
+            if (root/'pressure.toml').exists() and (root/'calls').read_text().count('host')==2:
+                import fcntl
+                # A blocking writer cannot complete: the client waits for the
+                # relay and a full stdout pipe before reading the load script.
+                for fd in [0,1]: fcntl.fcntl(fd,fcntl.F_SETPIPE_SZ,4096)
+                print(json.dumps(row),flush=True)
+                assert sys.stdin.readline()=='BEGIN;\n'
+                sock.sendall(b'Q'*(192*1024))
+                assert sock.makefile('rb').read(192*1024)==b'R'*(192*1024)
+                sys.stdout.write('committed:'+'0'*(128*1024))
+                sys.stdout.flush()
+                size=0
+                for line in sys.stdin:
+                    size+=len(line)
+                    if line.startswith("SELECT 'committed:"): break
+                assert size>100000
+                print('42',flush=True)
+                assert sys.stdin.readline()=='VACUUM (ANALYZE) public.fixture;\n'
+                audit('pressure-vacuum')
+                sys.exit(3)
             print(json.dumps(row),flush=True)
             if sys.stdin.read()=='\\q\n': audit('handoff')
     elif args[-1]=='/proc/net/tcp': print(' 0: 00000000:1538 88888888:0000 01')

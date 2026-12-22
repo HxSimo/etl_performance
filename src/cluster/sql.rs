@@ -74,9 +74,20 @@ pub(super) struct Server {
     start_epoch_s: u64,
     slots: u64,
     settings: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<Database>,
     // Omit on re-encoding old v1 histories, including terminal receipts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     proof: Option<SessionProof>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Database {
+    pub name: String,
+    pub oid: u32,
+    pub block_size: u64,
+    pub fixture_absent: bool,
 }
 
 impl Server {
@@ -136,6 +147,10 @@ pub(super) fn psql(host: &str, port: u16) -> Vec<String> {
         'proof',json_build_object('pid',fields[1]::integer,'pidfile_epoch_s',fields[2]::bigint,
             'start_epoch_us',(extract(epoch from pg_postmaster_start_time()) * 1000000)::bigint),
         'slots',(select count(*) from pg_replication_slots),
+        'database',json_build_object('name',datname,'oid',oid::bigint,
+            'block_size',current_setting('block_size')::bigint,
+            'fixture_absent',NOT EXISTS (SELECT FROM pg_class WHERE relname='fixture')
+                AND NOT EXISTS (SELECT FROM pg_publication WHERE pubname='bench_pub')),
         'settings',json_build_object({keys},'collate',datcollate,'ctype',datctype))
         FROM pg_database CROSS JOIN lockfile WHERE datname=current_database(); COMMIT;"
     );

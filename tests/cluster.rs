@@ -74,6 +74,7 @@ fn wrong_version_and_sensitive_diagnostics_fail_closed() {
 
 fn twice(extra: &str, args: &[&str]) {
     let dir = tempfile::tempdir().unwrap().keep();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
     eprintln!("Retained lifecycle evidence in {}", dir.display());
     plan(&dir, extra);
     let mut previous = Value::Null;
@@ -83,6 +84,7 @@ fn twice(extra: &str, args: &[&str]) {
         assert_eq!(report["passed"], true, "{report}");
         assert_eq!(report["cleanup"], "released");
         assert_eq!(report["server"]["slots"], 0);
+        assert_eq!(report["server"]["database"]["fixture_absent"], true);
         assert_eq!(report["server"]["settings"]["server_version_num"], "180007");
         assert_ne!(
             previous["server"]["system_identifier"],
@@ -138,6 +140,9 @@ fn fake_docker(root: &Path, case: &str, port: u16) -> Value {
     fs::set_permissions(root.join("docker"), fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(root.join("case"), case).unwrap();
     fs::write(root.join("port"), port.to_string()).unwrap();
+    if root.join("pressure.toml").exists() {
+        return fixture::compose_child(root);
+    }
     let output = Command::new(env!("CARGO_BIN_EXE_etl-performance"))
         .current_dir(root)
         .env("PATH", root)
@@ -214,6 +219,7 @@ fn wrong_compose_identity_never_authorizes_stop_or_deletion() {
 
 fn server(system: u64, data: &str, socket: &str, port: u16, listen: &str) -> Value {
     serde_json::json!({"system_identifier":system.to_string(),"start_epoch_s":1234,"slots":0,
+        "database":{"name":"postgres","oid":5,"block_size":8192,"fixture_absent":true},
         "proof":{"pid":1,"pidfile_epoch_s":1234,"start_epoch_us":1_234_000_001},
         "settings":{"server_version":"18.7","server_version_num":"180007","data_directory":data,
         "unix_socket_directories":socket,"listen_addresses":listen,"port":port.to_string(),
@@ -365,7 +371,33 @@ if case=='handoff-stopping' and (root/'calls').read_text().count('psql')==3:
 if case=='changed-proof' or (case=='before-signal' and (root/'calls').read_text().count('psql')==4):
     p=pathlib.Path('data/postmaster.pid')
     p.write_text(p.read_text().replace('\n1234\n','\n1235\n'))
+scenario=root/'scenario'
+prepare=scenario.exists() and '-f' in sys.argv and (root/'calls').read_text().count('psql')==3
+if prepare and scenario.read_text()=='invalid': obj['slots']=1
 print(json.dumps(obj),flush=True)
+if prepare:
+    import time
+    action=scenario.read_text()
+    for line in sys.stdin:
+        with (root/'commands').open('a') as f: f.write(line)
+        if action=='eof':
+            sys.stdout.write('committed:4')
+            sys.exit(0)
+        if action in ('cancel','timeout'): time.sleep(20)
+        if line.startswith('INSERT') and action=='transaction':
+            print('psql:<stdin>:4: ERROR:  23505',file=sys.stderr)
+            sys.exit(3)
+        if line.startswith("SELECT 'committed:"):
+            print('committed:42',flush=True)
+        if line.startswith('VACUUM') and action=='vacuum': sys.exit(3)
+        if line.startswith("SELECT 'analyzed'"): print('analyzed',flush=True)
+        if line.startswith('CREATE PUBLICATION') and action=='publication': sys.exit(3)
+        if line.startswith("SELECT 'published:"): print('published:43',flush=True)
+        if line.startswith("WHERE ns.nspname="):
+            print(json.dumps(json.loads((root/'catalog').read_text())),flush=True)
+        if line.startswith("SELECT 'finished'"): print('finished',flush=True)
+        if line.startswith('\\q'): sys.exit(3)
+    sys.exit(1)
 if '-f' in sys.argv and sys.stdin.read()=='\\q\n':
     (root/'handoff').touch()
 "#,
@@ -875,6 +907,7 @@ fn served(root: &Path, case: &str, route: Route) -> Value {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let addr = listener.local_addr().unwrap();
     let reply = fs::read_to_string(root.join("server")).unwrap();
+    let pressure = root.join("pressure.toml").exists();
     let responder = std::thread::spawn(move || {
         let mut listener = Some(listener);
         for n in 0..2 {
@@ -935,6 +968,12 @@ fn served(root: &Path, case: &str, route: Route) -> Value {
                 data["system_identifier"] = "444".into();
             }
             writeln!(stream, "verified {data}").unwrap();
+            if pressure && n == 1 {
+                let mut request = vec![0; 192 * 1024];
+                stream.read_exact(&mut request).unwrap();
+                assert!(request.iter().all(|&b| b == b'Q'));
+                stream.write_all(&vec![b'R'; request.len()]).unwrap();
+            }
             let mut rest = Vec::new();
             stream.read_to_end(&mut rest).unwrap();
             assert!(rest.is_empty());
@@ -1316,3 +1355,6 @@ fn already_stopped_recovery_checks_last_container_start_before_removal() {
 
 #[path = "cluster/scope.rs"]
 mod scope;
+
+#[path = "cluster/fixture.rs"]
+mod fixture;

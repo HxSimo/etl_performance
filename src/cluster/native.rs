@@ -688,6 +688,7 @@ mod tests {
             server: Some(server),
             route: None,
             docker_root: None,
+            load_bytes: 0,
             report: &mut report,
         });
         test(&mut guarded.0);

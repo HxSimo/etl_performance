@@ -1,5 +1,6 @@
 //! One local PostgreSQL lease. Provisioning has no TrialResult or timing sample.
 mod compose;
+pub mod fixture;
 mod journal;
 mod native;
 mod process;
@@ -39,6 +40,8 @@ pub(crate) enum Fault {
     Identity,
     IdentityConflict,
     Transport,
+    Fixture,
+    Catalog,
     InterruptedJournal,
     JournalFull,
     Io,
@@ -97,6 +100,8 @@ pub struct Report {
     evidence_parent_levels: Vec<usize>,
     execution: Execution,
     error: Option<Fault>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sqlstate: Option<String>,
     cleanup: Cleanup,
     failures: Vec<Failure>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -172,13 +177,23 @@ struct Space {
     samples: u64,
 }
 
+const DISK_FLOOR: u64 = 512 * 1024 * 1024;
+
+fn require_capacity(available: Option<u64>, load_bytes: u64) -> Result<()> {
+    let required = DISK_FLOOR.checked_add(load_bytes).ok_or(Fault::DiskLow)?;
+    if available.ok_or(Fault::DiskUnknown)? < required {
+        return Err(Fault::DiskLow);
+    }
+    Ok(())
+}
+
 impl Space {
     fn observe(&mut self, bytes: Option<u64>) -> Result<()> {
         let bytes = bytes.ok_or(Fault::DiskUnknown)?;
         self.initial_bytes.get_or_insert(bytes);
         self.minimum_bytes = Some(self.minimum_bytes.unwrap_or(bytes).min(bytes));
         self.samples += 1;
-        if bytes < 512 * 1024 * 1024 {
+        if bytes < DISK_FLOOR {
             return Err(Fault::DiskLow);
         }
         Ok(())
@@ -232,6 +247,7 @@ struct Lease<'a> {
     server: Option<Child>,
     route: Option<std::os::unix::net::UnixListener>,
     docker_root: Option<PathBuf>,
+    load_bytes: u64,
     report: &'a mut Report,
 }
 
@@ -370,7 +386,21 @@ impl<'b> Lease<'b> {
         let observed = server.stamp();
         match sql::verify(server, id, self.journal.state.server.as_ref()) {
             Err(Fault::IdentityConflict) => Err(self.conflict(Conflict::Sql(observed))),
-            other => other,
+            Ok(server) => {
+                let db = server.database.as_ref().ok_or(Fault::Catalog)?;
+                let expect_empty =
+                    !self.releasing || (!self.report.recovery && self.load_bytes == 0);
+                if db.name != "postgres"
+                    || db.oid == 0
+                    || !db.block_size.is_power_of_two()
+                    || !(1024..=32768).contains(&db.block_size)
+                    || (expect_empty && !db.fixture_absent)
+                {
+                    return Err(Fault::Catalog);
+                }
+                Ok(server)
+            }
+            Err(e) => Err(e),
         }
     }
 
@@ -516,16 +546,17 @@ impl<'b> Lease<'b> {
     }
 }
 
-/// Exercise the same acquisition and release used by a future fixture, or
+/// Exercise the same acquisition and release used by fixture preparation, or
 /// reconcile one interrupted run. Recovery never grants a verified connection.
 pub fn check(input: &Resolved, cancel: &AtomicBool, recover: Option<&str>) -> Report {
-    with_cluster(input, cancel, recover, |session| session.close())
+    with_cluster(input, cancel, recover, 0, |session| session.close())
 }
 
 pub(crate) fn with_cluster(
     input: &Resolved,
     cancel: &AtomicBool,
     recover: Option<&str>,
+    load_bytes: u64,
     use_verified: impl FnOnce(route::Session<'_>) -> Result<()>,
 ) -> Report {
     let exp = input.plan().experiment();
@@ -545,6 +576,7 @@ pub(crate) fn with_cluster(
         evidence_parent_levels: Vec::new(),
         execution: Execution::Succeeded,
         error: None,
+        sqlstate: None,
         cleanup: if recover.is_some() {
             Cleanup::Unverified
         } else {
@@ -575,7 +607,11 @@ pub(crate) fn with_cluster(
         };
         budget.check()?;
         if recover.is_none() {
-            report.storage.observe(free(&parent))?;
+            let available = free(&parent);
+            report.storage.observe(available)?;
+            if input.bindir.is_some() {
+                require_capacity(available, load_bytes)?;
+            }
         }
         let journal = Journal::open(input, &parent, recover, &mut report, budget)?;
         report.cleanup = Cleanup::Unverified;
@@ -593,6 +629,7 @@ pub(crate) fn with_cluster(
             server: None,
             route: None,
             docker_root: None,
+            load_bytes,
             report: &mut report,
         };
         if recover.is_none() {

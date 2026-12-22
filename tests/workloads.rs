@@ -61,3 +61,6 @@ fn invalid(path: &Path) -> String {
     assert!(!e.is_empty());
     e
 }
+
+#[path = "workloads/fixture.rs"]
+mod fixture;

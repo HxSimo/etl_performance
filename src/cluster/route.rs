@@ -2,22 +2,137 @@
 //! byte relay with exactly one destination, the inspected host publication.
 //! Only libpq handles authentication. The relay treats the protocol as opaque.
 use super::*;
+use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use std::{
     io::{Read, Write},
     net::TcpStream,
     os::unix::net::{UnixListener, UnixStream},
-    process::{ChildStdin, Stdio},
+    process::Stdio,
 };
 
-// Session use is scoped to the live, checked psql process. Task 5 must keep
-// driving the relay while exchanging commands. No reconnect or DSN escapes.
+// The only public operation on a checked session takes a sealed fixture
+// command. No client, connection information or arbitrary SQL escapes.
 pub(crate) struct Session<'a> {
-    input: &'a mut ChildStdin,
+    pub(super) database: sql::Database,
+    channel: Channel<'a>,
+}
+
+struct Channel<'a> {
+    child: &'a mut Child,
+    progress: &'a mut dyn FnMut() -> Result<bool>,
+    remaining: usize,
 }
 
 impl Session<'_> {
     pub(super) fn close(self) -> Result<()> {
-        self.input.write_all(b"\\q\n").map_err(|_| Fault::Transport)
+        self.channel
+            .child
+            .stdin
+            .take()
+            .ok_or(Fault::Transport)?
+            .write_all(b"\\q\n")
+            .map_err(|_| Fault::Transport)
+    }
+
+    pub(super) fn exchange(&mut self, command: fixture::Command<'_>) -> Result<Vec<u8>> {
+        self.channel.control(command.bytes())
+    }
+}
+
+impl Channel<'_> {
+    // Exactly one LF-terminated control record per request. A data stream
+    // will need its own decoder and quota, never an enlarged control buffer.
+    fn control(&mut self, mut request: &[u8]) -> Result<Vec<u8>> {
+        let mut line = Vec::new();
+        let mut chunk = [0; 8192];
+        loop {
+            let mut advanced = (self.progress)()?;
+            if !request.is_empty() {
+                let input = self.child.stdin.as_mut().ok_or(Fault::Transport)?;
+                match input.write(request) {
+                    Ok(0) => return Err(Fault::Transport),
+                    Ok(n) => {
+                        request = &request[n..];
+                        advanced = true;
+                    }
+                    Err(e) if retry(&e) => (),
+                    Err(_) => return Err(Fault::Transport),
+                }
+            }
+            let output = self.child.stdout.as_mut().ok_or(Fault::Transport)?;
+            match output.read(&mut chunk) {
+                Ok(0) => return Err(Fault::Transport),
+                Ok(n) => {
+                    self.remaining = self.remaining.checked_sub(n).ok_or(Fault::Transport)?;
+                    line.extend_from_slice(&chunk[..n]);
+                    if let Some(end) = chunk[..n].iter().position(|b| *b == b'\n') {
+                        if end + 1 != n || !request.is_empty() {
+                            return Err(Fault::Transport);
+                        }
+                        line.pop();
+                        return Ok(line);
+                    }
+                }
+                Err(e) if retry(&e) => {
+                    if process::finished(self.child)? {
+                        return Err(Fault::Transport);
+                    }
+                    if !advanced {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                }
+                Err(_) => return Err(Fault::Transport),
+            }
+        }
+    }
+}
+
+fn retry(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+    )
+}
+
+fn nonblocking(fd: impl std::os::fd::AsFd) -> Result<()> {
+    let flags = fcntl_getfl(&fd).map_err(|_| Fault::Transport)?;
+    fcntl_setfl(fd, flags | OFlags::NONBLOCK).map_err(|_| Fault::Transport)
+}
+
+// Never persist server text, SQL, file names or connection diagnostics. Retain
+// at most one SQLSTATE from psql's terse, nonlocalized error format.
+#[derive(Default)]
+struct Diagnostic {
+    bytes: Vec<u8>,
+}
+
+impl Diagnostic {
+    fn drain(&mut self, stderr: &mut std::process::ChildStderr) -> Result<()> {
+        let mut buf = [0; 4096];
+        loop {
+            match stderr.read(&mut buf) {
+                Ok(0) => return Ok(()),
+                Ok(n) if self.bytes.len() + n <= 16 * 1024 => {
+                    self.bytes.extend_from_slice(&buf[..n])
+                }
+                Err(e) if retry(&e) => return Ok(()),
+                _ => return Err(Fault::Transport),
+            }
+        }
+    }
+
+    fn sqlstate(&self) -> Option<String> {
+        std::str::from_utf8(&self.bytes)
+            .ok()?
+            .lines()
+            .find_map(|line| {
+                let code = line.rsplit_once("ERROR:")?.1.trim();
+                (code.len() == 5
+                    && code
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
+                .then(|| code.to_owned())
+            })
     }
 }
 
@@ -38,6 +153,9 @@ impl Direction {
             self.pending.extend_from_slice(&buf[..n]);
         }
         let n = to.write(&self.pending)?;
+        if n == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
         self.pending.drain(..n);
         self.transferred += n;
         Ok(())
@@ -67,29 +185,30 @@ impl Relay {
         })
     }
 
-    fn poll(&mut self, listener: &UnixListener) -> Result<()> {
+    fn poll(&mut self, listener: &UnixListener) -> Result<bool> {
         if self.client.is_none() {
             match listener.accept() {
                 Ok((client, _)) => {
                     client.set_nonblocking(true)?;
                     self.client = Some(client);
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Err(e) if retry(&e) => return Ok(false),
                 Err(_) => return Err(Fault::Transport),
             }
         }
         let client = self.client.as_ref().ok_or(Fault::Transport)?;
+        let mut moved = false;
         for result in [
             self.request.pump(client, &self.host),
             self.response.pump(&self.host, client),
         ] {
-            if let Err(e) = result
-                && e.kind() != io::ErrorKind::WouldBlock
-            {
-                return Err(Fault::Transport);
+            match result {
+                Ok(()) => moved = true,
+                Err(e) if retry(&e) => (),
+                Err(_) => return Err(Fault::Transport),
             }
         }
-        Ok(())
+        Ok(moved)
     }
 
     fn live(&self) -> bool {
@@ -111,7 +230,9 @@ impl Lease<'_> {
         let mut cmd = self.client(&id, true)?;
         // -c runs the inspection. -f - then waits for commands on this same
         // connection until we close stdin. Noninteractive psql never resets it.
-        cmd.args(["-f", "-"]).stdin(Stdio::piped());
+        cmd.args(["-v", "VERBOSITY=sqlstate", "-f", "-"])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped());
         let mut relay = if self.input.bindir.is_none() {
             if self.route.is_none() {
                 self.route = Some(self.journal.bind_route()?);
@@ -120,36 +241,71 @@ impl Lease<'_> {
         } else {
             None
         };
-        let mut handoff = Some(use_session);
-        self.observe_helper(&mut cmd, |lease, child, bytes| {
-            if handoff.is_none() {
-                return Ok(());
-            }
-            let ready = bytes.contains(&b'\n');
-            if ready {
-                let verified = lease.verify(bytes, &id)?;
-                if Some(&verified) != lease.journal.state.server.as_ref() {
-                    return Err(Fault::Settings);
-                }
-            }
-            if let Some(bridge) = relay.as_mut() {
-                bridge.poll(lease.route.as_ref().ok_or(Fault::Transport)?)?;
-            }
-            if ready {
-                if relay.is_some() {
-                    lease.record_listener()?;
-                } else {
-                    // The native postmaster may have started shutting down
-                    // while psql returned the checked row.
-                    lease.gate()?;
-                }
+        self.supervise(&mut cmd, |lease, child| {
+            nonblocking(child.stdin.as_ref().ok_or(Fault::Transport)?)?;
+            nonblocking(child.stdout.as_ref().ok_or(Fault::Transport)?)?;
+            let mut stderr = child.stderr.take().ok_or(Fault::Transport)?;
+            nonblocking(&stderr)?;
+            let mut diagnostic = Diagnostic::default();
+            let mut progress = |lease: &mut Self, relay: &mut Option<Relay>| {
+                diagnostic.drain(&mut stderr)?;
                 lease.guard()?;
-                if process::finished(child)? || relay.as_ref().is_some_and(|r| !r.live()) {
+                match relay {
+                    Some(r) => r.poll(lease.route.as_ref().ok_or(Fault::Transport)?),
+                    None => Ok(false),
+                }
+            };
+            let mut inspection = Channel {
+                child,
+                progress: &mut || progress(lease, &mut relay),
+                remaining: 256 * 1024,
+            };
+            let bytes = inspection.control(&[])?;
+            let remaining = inspection.remaining;
+            let verified = lease.verify(&bytes, &id)?;
+            if Some(&verified) != lease.journal.state.server.as_ref() {
+                return Err(Fault::Settings);
+            }
+            if relay.is_some() {
+                lease.record_listener()?;
+            } else {
+                lease.gate()?;
+                require_capacity(free(&lease.journal.root), lease.load_bytes)?;
+            }
+            lease.guard()?;
+            if process::finished(child)? || relay.as_ref().is_some_and(|r| !r.live()) {
+                return Err(Fault::Transport);
+            }
+            let result = use_session(Session {
+                database: verified.database.ok_or(Fault::Catalog)?,
+                channel: Channel {
+                    child,
+                    progress: &mut || progress(lease, &mut relay),
+                    remaining,
+                },
+            });
+            if let Err(e) = result {
+                let _ = diagnostic.drain(&mut stderr);
+                lease.report.sqlstate = diagnostic.sqlstate();
+                return Err(
+                    if e == Fault::Transport && lease.report.sqlstate.is_some() {
+                        Fault::Fixture
+                    } else {
+                        e
+                    },
+                );
+            }
+            child.stdin.take();
+            // The final control record cannot substitute for EOF and a
+            // successful direct child status (checked by supervise).
+            process::capture(child, |_, extra| {
+                lease.guard()?;
+                diagnostic.drain(&mut stderr)?;
+                if !extra.is_empty() {
                     return Err(Fault::Transport);
                 }
-                let mut input = child.stdin.take().ok_or(Fault::Helper)?;
-                handoff.take().ok_or(Fault::Helper)?(Session { input: &mut input })?;
-            }
+                Ok(())
+            })?;
             Ok(())
         })
         .map_err(|e| {
@@ -158,10 +314,38 @@ impl Lease<'_> {
             } else {
                 e
             }
-        })?;
-        if handoff.is_some() {
-            return Err(Fault::Transport);
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relay_retains_short_writes_and_enforces_one_cumulative_limit() {
+        let mut d = Direction::default();
+        let mut sink = [0; 3];
+        d.pump(&b"abcdef"[..], &mut sink[..]).unwrap();
+        assert_eq!(&sink, b"abc");
+        d.pump(io::empty(), &mut sink[..]).unwrap();
+        assert_eq!(&sink, b"def");
+        d.transferred = 512 * 1024 - 1;
+        d.pump(&b"x"[..], io::sink()).unwrap();
+        assert!(d.pump(&b"x"[..], io::sink()).is_err());
+        assert!(Direction::default().pump(io::empty(), io::sink()).is_err());
+    }
+
+    #[test]
+    fn diagnostics_only_export_a_sqlstate() {
+        for (text, code) in [
+            ("psql:<stdin>:5: ERROR:  22003\n", Some("22003")),
+            ("ERROR:  22003 secret", None),
+            ("ERROR:  postgresql://user:password", None),
+            ("untrusted", None),
+        ] {
+            let diagnostic = Diagnostic { bytes: text.into() };
+            assert_eq!(diagnostic.sqlstate().as_deref(), code);
         }
-        Ok(())
     }
 }
